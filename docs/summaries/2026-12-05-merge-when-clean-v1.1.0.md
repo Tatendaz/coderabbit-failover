@@ -10,7 +10,7 @@
 ## Steps
 - Checked the cause in GitHub's docs ("Triggering a workflow from a workflow") and on
   `Quant_Backtest_Platform`: commit `8cb42e3`, merged by `app/github-actions`, has no `push` run.
-- Downloaded every workflow of the 24 caller repos. 38 of them run on a push to the default
+- Downloaded every workflow of the 24 caller repos. 40 of them run on a push to the default
   branch. None listens for `repository_dispatch` today, so the new event starts nothing by
   surprise.
 - Read the REST docs for "Create a repository dispatch event": it needs "Contents" write.

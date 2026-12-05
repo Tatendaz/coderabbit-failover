@@ -104,7 +104,8 @@ commit. Parallel runs, retries, the read sandbox and the cost of the skip scan:
 Repos call `.github/workflows/reusable-merge-when-clean.yml` at the tag `merge-when-clean-v1`. It merges
 a PR once CI is green, a real review ran on the head and no thread is open. After each merge it
 sends a `repository_dispatch` event of type `merge-when-clean`, so workflows that listen for it run
-on the default branch after the merge. Caller example, release steps and tests:
+on the default branch after the merge. The caller wakes it when a review, a status, a CI workflow
+or an app's check run ends. Caller example, release steps and tests:
 [docs/merge-when-clean.md](docs/merge-when-clean.md).
 
 ## Limits

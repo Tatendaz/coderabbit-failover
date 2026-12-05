@@ -47,6 +47,11 @@ on:
   status: {}
   pull_request_review:
     types: [submitted]
+  workflow_run:
+    workflows: [CI, zizmor]    # every workflow that runs on a pull request; never this one
+    types: [completed]
+  check_run:
+    types: [completed]
   workflow_dispatch: {}
 permissions:
   contents: write
@@ -55,7 +60,10 @@ permissions:
   statuses: read
 jobs:
   merge:
-    if: github.event_name != 'status' || github.event.state == 'success'
+    if: >-
+      (github.event_name != 'status' || github.event.state == 'success') &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') &&
+      (github.event_name != 'check_run' || github.event.check_run.conclusion == 'success')
     uses: Tatendaz/coderabbit-failover/.github/workflows/reusable-merge-when-clean.yml@merge-when-clean-v1
     # Private repos on self-hosted runners:
     # with:
@@ -84,7 +92,70 @@ rules:
 Other paths in this repo, and every other `uses:`, still fall under zizmor's implicit
 `"*": hash-pin`. From v1.0.1 the shared job never merges a PR that touches the zizmor
 config; the owner merges those. From v1.0.2 it counts CodeRabbit's check-run review. From
-v1.1.0 it sends a `repository_dispatch` after each merge (next section).
+v1.1.0 it sends a `repository_dispatch` after each merge ("Run CI and deploys after a merge").
+
+## When the job wakes
+
+| Event | What it covers |
+|---|---|
+| `status` | A commit status turns `success`: the backup review, Vercel, CodeRabbit's older status. |
+| `pull_request_review` | A review is submitted. |
+| `workflow_run` | A workflow that runs on pull requests ends with `success`: CI ends after the review. |
+| `check_run` | A check run from an app ends with `success`: CodeRabbit's review ends after CI. |
+| `schedule` | The net under the others. The cron asks for 48 runs a day. From 2026-12-01 to 2026-12-05 GitHub started 1 to 5 a day in these repos. |
+| `workflow_dispatch` | By hand: `gh workflow run merge-when-clean.yml -R Tatendaz/<repo>`. |
+
+An Actions job reports as a check run, and a check run sends no `status` event. GitHub also
+sends no `check_run` event for the check runs of Actions jobs ("to prevent recursive
+workflows", events docs). Before the `workflow_run` trigger, a PR whose CI ended after its
+review waited for the schedule or for a run by hand.
+
+`workflow_run` takes workflow names, not files. List every workflow of the repo that has a
+`pull_request` trigger. Never list `Merge when clean`: a workflow that listens for its own
+runs loops. A new pull-request workflow needs a new name in the list; until then the PR waits
+for one of the other events.
+
+A run that starts on a failed or cancelled run, or on a check run that is not `success`, ends
+as `skipped` in the `if`. It uses no runner.
+
+### zizmor and `workflow_run`
+
+zizmor's `dangerous-triggers` audit flags `workflow_run` as high. The risk it names: the
+started job holds a write token and secrets, also when a fork's pull request started the first
+workflow, and many such jobs then run code or files from that pull request.
+
+This job does not:
+
+- The shared job is one inline script. It has no `uses:` step, so no checkout and no artifact
+  download. It runs no `git` command.
+- It reads 4 values from GitHub: the runner labels the caller passes, the token, the repo name
+  and the owner name. It reads nothing from the event.
+- The caller has no step of its own. Its `if` reads one field of the event, the conclusion,
+  which GitHub sets.
+- The event changes when the job runs, not what it does. On every event the job reads all open
+  PRs through the API and applies the same rules. Anyone who can submit a review could already
+  start it.
+
+`tests/merge_when_clean/test_caller.py` checks the first three points on every run of
+`Self-tests`.
+
+Allow the one line in the calling repo's `.github/zizmor.yml`, by its line number:
+
+```yaml
+rules:
+  dangerous-triggers:
+    ignore:
+      - merge-when-clean.yml:18    # the line that holds `workflow_run:` in that repo's file
+```
+
+Use the number from the repo's own file: `grep -n '^  workflow_run:' .github/workflows/merge-when-clean.yml`.
+It is 18 in the 24 caller files today. They carry a header comment that the short example
+above leaves out; in that example the line is 8.
+
+Do not use an inline `# zizmor: ignore[dangerous-triggers]` comment. With zizmor 1.31.1 the
+comment on the `workflow_run:` line also hid a `pull_request_target` trigger added to the same
+file. The entry with a line number hid only the one line. When the line moves, zizmor fails
+until the number is right.
 
 The tag is a moving ref with write permissions in every caller. Anyone who can move it changes
 what runs in all of them. Only the owner can push to this repo. A tag ruleset that blocks

@@ -9,8 +9,12 @@ Every run (launchd, every 3 minutes, and once at login/wake):
   1. Finds repos with open PRs (one search call), keeps the ACTIVE ones (not archived,
      not a fork, pushed this year), and reads their issue comments updated since the last
      good poll. The window covers any time the Mac was asleep or off.
-  2. Triggers: a coderabbitai[bot] comment that says it is rate-limited, or a comment that
-     starts with "/open-code-review" from OWNER/MEMBER/COLLABORATOR (always re-reviews).
+  2. Triggers: a coderabbitai[bot] comment that says it is rate-limited, a comment that
+     starts with "/open-code-review" from OWNER/MEMBER/COLLABORATOR, or a `CodeRabbit`
+     check run (app coderabbitai) that ended `skipped` on the head of an open PR. The skip
+     trigger leaves out drafts, fork PRs and PRs whose body says `@coderabbitai ignore`.
+     One review per head commit: a head that has a `success` or `failure` verdict is not
+     reviewed again, whatever asks for it.
   3. Reviews the triggered PRs (same-repo only, open) from a small worker pool
      (REVIEW_FAILOVER_CONCURRENCY, default 3), at most one review per repo at a time.
      While reviews run it polls again every 2 minutes and saves new triggers at once.
@@ -91,6 +95,28 @@ RATE_RE = re.compile(
     re.IGNORECASE,
 )
 TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
+# CodeRabbit reports each review as a check run. `skipped` means it did not review the PR
+# (a bot author, only filtered files, no files). The check name alone proves nothing: any
+# workflow can name a job "CodeRabbit", so the app that made the run must match too.
+CR_APP = "coderabbitai"
+CR_CHECK = "CodeRabbit"
+# The owner asks for the review by hand on a PR whose body says this, so a skip there is wanted.
+IGNORE_RE = re.compile(r"@coderabbitai\s+ignore", re.IGNORECASE)
+# One call for every open PR of the owner (GraphQL has its own rate bucket; about 6 points
+# per 50 PRs). The appId filter keeps the check suites of other apps out of the page limit.
+SKIP_QUERY = """query($q: String!, $app: Int!, $after: String) {
+  search(query: $q, type: ISSUE, first: 50, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest {
+      number isDraft isCrossRepository body headRefOid
+      repository { name }
+      commits(last: 1) { nodes { commit { oid
+        checkSuites(first: 10, filterBy: {appId: $app}) { nodes { app { slug }
+          checkRuns(first: 20, filterBy: {checkName: "%s"}) { nodes {
+            databaseId name status conclusion startedAt } } } } } } }
+    } }
+  }
+}""" % CR_CHECK
 # Claude Code's own limit errors: "Claude AI usage limit reached|<epoch>", "You've hit your
 # limit", API 429 rate_limit_error. Checked only on error output, never on a review result.
 CLAUDE_LIMIT_RE = re.compile(r"usage\s+limit|rate[\s_-]*limit|hit\s+your\s+limit", re.IGNORECASE)
@@ -135,7 +161,7 @@ SCHEMA = {
 }
 
 PROMPT = """You are the backup code reviewer for pull request #{pr} in {repo}.
-CodeRabbit is rate-limited, so your review stands in for its review. Be as strict as a
+CodeRabbit did not review it (rate limit or skip), so your review stands in. Be as strict as a
 senior reviewer, and report only findings you believe are real.
 
 The PR head commit {head} is checked out in the current directory.
@@ -282,6 +308,61 @@ def find_triggers(repo: str, since: datetime) -> list[dict]:
                 out.append({"repo": repo, "pr": pr, "manual": True,
                             "key": f"{repo}#{c['id']}@{c['created_at']}"})
     return out
+
+
+def coderabbit_app_id(st: dict) -> int:
+    if not st.get("cr_app_id"):
+        st["cr_app_id"] = int(gh_json("api", f"apps/{CR_APP}")["id"])
+    return st["cr_app_id"]
+
+
+def open_prs(app_id: int) -> list[dict]:
+    """Every open PR of OWNER, each with the CodeRabbit check runs on its last commit."""
+    out: list[dict] = []
+    after = None
+    while True:
+        args = ["api", "graphql", "-f", f"query={SKIP_QUERY}",
+                "-f", f"q=is:pr is:open user:{OWNER}", "-F", f"app={app_id}"]
+        if after:
+            args += ["-f", f"after={after}"]
+        page = gh_json(*args)["data"]["search"]
+        out += [n for n in page["nodes"] if n]
+        if not page["pageInfo"]["hasNextPage"]:
+            return out
+        after = page["pageInfo"]["endCursor"]
+
+
+def skip_triggers(prs: list[dict], repos: set[str]) -> list[dict]:
+    """One trigger for each PR whose latest CodeRabbit check run on its head is `skipped`.
+    The key holds the head, so a head triggers once and a new head triggers again."""
+    out = []
+    for p in prs:
+        repo = (p.get("repository") or {}).get("name")
+        head = p.get("headRefOid")
+        if repo not in repos or not head or p.get("isDraft") or p.get("isCrossRepository"):
+            continue
+        if IGNORE_RE.search(p.get("body") or ""):
+            continue
+        commits = (p.get("commits") or {}).get("nodes") or [{}]
+        commit = (commits[-1] or {}).get("commit") or {}
+        if commit.get("oid") != head:  # the checks belong to another commit
+            continue
+        runs = [r for s in (commit.get("checkSuites") or {}).get("nodes") or []
+                if ((s or {}).get("app") or {}).get("slug") == CR_APP
+                for r in (s.get("checkRuns") or {}).get("nodes") or []
+                if r and r.get("name") == CR_CHECK]
+        if not runs:
+            continue
+        latest = max(runs, key=lambda r: (r.get("startedAt") or "", r.get("databaseId") or 0))
+        if latest.get("conclusion") == "SKIPPED":  # null while the run is not finished
+            out.append({"repo": repo, "pr": int(p["number"]), "manual": False,
+                        "why": f"CodeRabbit skipped head {head[:7]}",
+                        "key": f"{repo}#{p['number']}@skip:{head}"})
+    return out
+
+
+def find_skips(st: dict) -> list[dict]:
+    return skip_triggers(open_prs(coderabbit_app_id(st)), active_repos(st))
 
 
 # --- review --------------------------------------------------------------------------
@@ -499,11 +580,14 @@ def review_pr(repo: str, pr: int, manual: bool, dry: bool, retry_since: str | No
         log(f"skip {repo}#{pr}: fork PR")
         return "skip"
     head, base = info["headRefOid"], info["baseRefName"]
-    if not manual:
-        st, at = head_status(repo, head)
-        if st and (st != "pending" or (at and now() - at < PENDING_STALE)):
-            log(f"skip {repo}#{pr}: head {head[:7]} already has review-failover={st}")
-            return "skip"
+    # One review per head. A verdict (success, failure) stands for every kind of trigger:
+    # a rate-limit notice, a skip and /open-code-review can all point at one head. A request
+    # by hand still gets past `error` and `pending`, so it can retry a failed or dead review.
+    st, at = head_status(repo, head)
+    fresh = st == "pending" and at and now() - at < PENDING_STALE
+    if st in ("success", "failure") or (not manual and (st == "error" or fresh)):
+        log(f"skip {repo}#{pr}: head {head[:7]} already has review-failover={st}")
+        return "skip"
     if dry:
         log(f"DRY would review {repo}#{pr} head {head[:7]}")
         return "done"
@@ -546,30 +630,42 @@ def poll(st: dict, inflight: set) -> None:
     since = max(last - timedelta(minutes=10), started - MAX_CATCHUP)
     seen: dict = st.setdefault("seen", {})
     queue: list = st.setdefault("queue", [])
+
+    def enqueue(t: dict) -> None:
+        if t["key"] in seen:
+            return
+        seen[t["key"]] = iso(started)
+        why = t.pop("why", "")
+        q = next((x for x in queue if x["repo"] == t["repo"] and x["pr"] == t["pr"]), None)
+        if q and id(q) in inflight:
+            q["again"] = True
+            q["again_manual"] = q.get("again_manual", False) or t["manual"]
+            log(f"queued {t['repo']}#{t['pr']} again (review running)")
+        elif q:
+            q["manual"] = q["manual"] or t["manual"]
+            if t["manual"] and q.get("retry"):
+                # A new request on a failed item: fresh tries, a full review now.
+                q.update(attempts=0, retry=True)
+                q.pop("not_before", None)
+        else:
+            queue.append({**t, "attempts": 0, "queued_at": iso(started)})
+            log(f"queued {t['repo']}#{t['pr']} (manual={t['manual']}{', ' + why if why else ''})")
+
     try:
         repos = sorted(active_repos(st) & repos_with_open_prs())
         for repo in repos:
             for t in find_triggers(repo, since):
-                if t["key"] in seen:
-                    continue
-                seen[t["key"]] = iso(started)
-                q = next((x for x in queue if x["repo"] == t["repo"] and x["pr"] == t["pr"]), None)
-                if q and id(q) in inflight:
-                    q["again"] = True
-                    q["again_manual"] = q.get("again_manual", False) or t["manual"]
-                    log(f"queued {t['repo']}#{t['pr']} again (review running)")
-                elif q:
-                    q["manual"] = q["manual"] or t["manual"]
-                    if t["manual"] and q.get("retry"):
-                        # A new request on a failed item: fresh tries, a full review now.
-                        q.update(attempts=0, retry=True)
-                        q.pop("not_before", None)
-                else:
-                    queue.append({**t, "attempts": 0, "queued_at": iso(started)})
-                    log(f"queued {t['repo']}#{t['pr']} (manual={t['manual']})")
+                enqueue(t)
         st["last_poll_ok"] = iso(started)
     except (RuntimeError, KeyError, TypeError, ValueError) as e:
         log(f"poll failed (will catch up next run): {e}")
+    # After the comments, so a PR that has both gets one queue item. Skips need no time
+    # window: the scan reads the state of every open PR, and `seen` holds the heads done.
+    try:
+        for t in find_skips(st):
+            enqueue(t)
+    except (RuntimeError, KeyError, TypeError, ValueError, AttributeError) as e:
+        log(f"skip scan failed (will retry next run): {e}")
     cutoff = started - timedelta(days=14)
     st["seen"] = {k: v for k, v in seen.items() if (parse(v) or started) > cutoff}
 

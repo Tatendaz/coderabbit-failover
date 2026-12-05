@@ -1,6 +1,6 @@
 ---
 name: coderabbit-failover
-description: Spend CodeRabbit reviews through a shared budget ledger, and start a local backup review (Claude Code + open-code-review) when CodeRabbit is rate-limited, so a PR never waits for a review window. Use before opening a PR, pushing to a PR with auto-review, posting `@coderabbitai review`, running `coderabbit review`, or when CodeRabbit says it is rate-limited.
+description: Spend CodeRabbit reviews through a shared budget ledger, and start a local backup review (Claude Code + open-code-review) when CodeRabbit is rate-limited or skips the PR, so a PR never waits for a review window. Use before opening a PR, pushing to a PR with auto-review, posting `@coderabbitai review`, running `coderabbit review`, or when CodeRabbit says it is rate-limited.
 ---
 
 # CodeRabbit budget + backup review
@@ -10,7 +10,8 @@ Parallel agents burn that pool fast. This skill does two things:
 
 1. `scripts/coderabbit_budget.py` keeps one ledger (`~/.claude/coderabbit/ledger.json`)
    and books a review slot before anything spends one.
-2. `reviewer/local_reviewer.py` runs a backup review on your Mac when CodeRabbit is on hold.
+2. `reviewer/local_reviewer.py` runs a backup review on your Mac when CodeRabbit is on hold
+   or skips the PR (bot PRs such as Dependabot, lockfile-only PRs). One review per head commit.
 
 `budget` below means `python3 <this skill>/scripts/coderabbit_budget.py`.
 

@@ -29,7 +29,8 @@ live. B: the job reads `.github/dependabot-watch` from the default branch and fa
   no Dependabot PR.
 - The first version found a bad regex only when a Dependabot PR was checked. The backup review
   of the PR said a broken list then stays green until the next Dependabot PR. Now the job tries
-  every line once at the start of the run.
+  every line once when it has read the file. A run with no PR to check still ends before the
+  read, as it did for `.github/merge-hold-paths`: nothing can merge in it.
 - `watch_hits` prints `ok:` before its answer. The PR goes on only for `ok:` alone, so a jq
   that fails and prints nothing cannot read as "no match". One case runs a jq that fails for
   one PR's check.

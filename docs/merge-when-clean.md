@@ -269,6 +269,9 @@ What the job does on each run:
 3. It tests each name against each line with jq's `test`. A match ends the check for that PR:
    `#211: skip (Dependabot update of a watched package: jose, next; a person merges these)`.
 
+A run with no PR to check (no Dependabot PR and no owner PR that opted in) ends before it
+reads the file, so it does not see a broken list. Nothing can merge in such a run.
+
 The watch list applies to Dependabot PRs only. The owner's `security/` and `automerge` PRs are
 not checked against it. A repo with no file works as before, and the job does not read the
 commits there.
@@ -279,7 +282,7 @@ The job does not merge a Dependabot PR when it cannot do the check:
 |---|---|---|
 | The file is missing (HTTP 404) | No watch list. Dependabot PRs merge as before. | green |
 | The file cannot be read (any other error) | Merges no Dependabot PR. Owner PRs go on. | red |
-| A line is a bad regex | Merges no Dependabot PR. Owner PRs go on. Found at the start of each run, also with no Dependabot PR open. | red |
+| A line is a bad regex | Merges no Dependabot PR. Owner PRs go on. Found at the start of each run that has a PR to check, also when none of them is a Dependabot PR. | red |
 | jq fails on the check of one PR | Does not merge that PR. | green |
 | The commits of a PR cannot be read | Does not merge that PR. | red |
 | No package name can be read from a PR | Does not merge that PR. | green |

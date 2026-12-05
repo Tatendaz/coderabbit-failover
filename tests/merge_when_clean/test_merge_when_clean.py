@@ -1350,7 +1350,7 @@ watch_hits() {
 }
 if [ -n "$watch" ]; then
   echo "watch list: $(tr '\n' ' ' <<<"$watch")"
-  # Try every line once now, so a bad regex shows in a run with no Dependabot PR too.
+  # Try every line once now, so a bad regex shows in a run that checks only owner PRs too.
   watch_hits <<<"probe" >/dev/null 2>"$err" \
     || { echo "bad regex in .github/dependabot-watch: $(head -c 200 "$err"); merging no Dependabot PR"; watch_ok=no; }
 fi

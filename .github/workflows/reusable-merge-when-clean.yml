@@ -126,15 +126,21 @@ jobs:
             echo "could not read .github/dependabot-watch: $(head -c 200 "$err"); merging no Dependabot PR"
             watch=""; watch_ok=no
           fi
-          [ -z "$watch" ] || echo "watch list: $(tr '\n' ' ' <<<"$watch")"
-          # Prints the names on stdin that match a line of the watch list, as "a, b". Fails on a bad
-          # regex. jq's regex engine reads `^next$`, `^@aws-sdk/` and `\d` the way dependabot-heal's
+          # Prints "ok:" and the names on stdin that match a line of the watch list: "ok:a, b", or "ok:"
+          # alone when none does. Prints nothing and fails on a bad regex. Every line is tried on every
+          # name. jq's regex engine reads `^next$`, `^@aws-sdk/` and `\d` the way dependabot-heal's
           # does; grep -E does not.
           watch_hits() {
             jq -Rrn --arg pats "$watch" '($pats | split("\n")) as $p
               | [inputs | select(length > 0)] | unique
-              | map(select(. as $n | any($p[]; . as $re | $n | test($re)))) | join(", ")'
+              | map(select(. as $n | [$p[] | . as $re | $n | test($re)] | any)) | "ok:" + join(", ")'
           }
+          if [ -n "$watch" ]; then
+            echo "watch list: $(tr '\n' ' ' <<<"$watch")"
+            # Try every line once now, so a bad regex shows in a run with no Dependabot PR too.
+            watch_hits <<<"probe" >/dev/null 2>"$err" \
+              || { echo "bad regex in .github/dependabot-watch: $(head -c 200 "$err"); merging no Dependabot PR"; watch_ok=no; }
+          fi
 
           # Every package name that Dependabot writes for a PR, one per line. $1 is the title; stdin is
           # the PR body and the commit messages. Sources: `dependency-name:` in the commit message, the
@@ -213,12 +219,13 @@ jobs:
               names=$(dep_names "$title" <<<"$body"$'\n'"$msgs")
               # Fail closed: no name read means the check saw nothing, not that nothing is watched.
               if [ -z "$names" ]; then echo "#$pr: skip (could not read which packages Dependabot updates; the repo has a watch list)"; return; fi
-              # A broken watch list must not read as "no match".
-              hits=$(watch_hits <<<"$names" 2>"$err"); rc=$?
-              if [ "$rc" != 0 ]; then
-                echo "#$pr: skip (bad regex in .github/dependabot-watch, or the check failed: $(head -c 200 "$err"); merging no Dependabot PR)"; watch_ok=no; return
+              # Only "ok:" alone lets the PR go on. A watched name stops it, and so does a check that
+              # printed nothing, so a failed check never reads as "no match".
+              hits=$(watch_hits <<<"$names" 2>/dev/null)
+              if [ "$hits" != "ok:" ]; then
+                hits=${hits#ok:}
+                echo "#$pr: skip (Dependabot update of a watched package: ${hits:-unknown, the check failed}; a person merges these)"; return
               fi
-              if [ -n "$hits" ]; then echo "#$pr: skip (Dependabot update of a watched package: $hits; a person merges these)"; return; fi
             fi
 
             # Fail closed: if the file list cannot be read in full, do not merge.

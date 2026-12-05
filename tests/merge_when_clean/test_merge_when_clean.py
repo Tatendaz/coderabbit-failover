@@ -13,6 +13,7 @@ two dispatch tries costs no time.
 import json
 import re
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -229,13 +230,28 @@ class Runner:
         sleep.chmod(0o755)
         self.bindir = bindir
 
-    def __call__(self, prs, hold=None, overrides=None, watch=None):
+    def __call__(self, prs, hold=None, overrides=None, watch=None, jq_fails_on=None):
+        """jq_fails_on: a package name. The watch check that reads it gets a jq that prints nothing
+        and exits 5, as a crashed jq does. Every other jq call runs the real jq."""
         routes = self.tmp / "routes.json"
         log = self.tmp / "calls.log"
+        if jq_fails_on:
+            jq = self.bindir / "jq"
+            jq.write_text(f"""#!/bin/sh
+case " $* " in *" pats "*)
+  in=$(cat)
+  case "$in" in *"$FAKE_JQ_FAIL"*) exit 5;; esac
+  printf '%s\\n' "$in" | "{shutil.which("jq")}" "$@"
+  exit $?;;
+esac
+exec "{shutil.which("jq")}" "$@"
+""")
+            jq.chmod(0o755)
         routes.write_text(json.dumps(routes_for(prs, hold, overrides, watch)))
         log.write_text("")
         env = dict(os.environ, PATH=f"{self.bindir}:{os.environ['PATH']}", REPO=REPO, OWNER=OWNER,
-                   GH_TOKEN="fake", FAKE_GH_ROUTES=str(routes), FAKE_GH_LOG=str(log))
+                   GH_TOKEN="fake", FAKE_GH_ROUTES=str(routes), FAKE_GH_LOG=str(log),
+                   FAKE_JQ_FAIL=jq_fails_on or "")
         bash = os.environ.get("MWC_BASH", "bash")
         p = subprocess.run([bash, "--noprofile", "--norc", "-e", "-o", "pipefail", str(self.script)],
                            env=env, capture_output=True, text=True, timeout=60)
@@ -929,7 +945,7 @@ def group(number, body, commits):
     return dependabot_pr(number, GROUP_TITLE, body, commits=commits)
 
 
-@case('if [ -n "$hits" ]; then echo "#$pr: skip (Dependabot update', 'if false; then echo "#$pr: skip (Dependabot update')
+@case('if [ "$hits" != "ok:" ]; then', 'if false; then')
 def watched_dependabot_group_skipped(run):
     # The shape of a real group PR: a table, one "Updates" line per package, and the commit's list.
     names = ["react", "jose", "vitest", "next"]
@@ -1124,20 +1140,38 @@ def unreadable_watch_list_is_reported_at_the_end(run):
 BAD_WATCH = "^next$\n^docs/(\n"
 
 
-@case('if [ "$rc" != 0 ]; then\n      echo "#$pr: skip (bad regex in .github/dependabot-watch',
-      'if false; then\n      echo "#$pr: skip (bad regex in .github/dependabot-watch')
+@case('merging no Dependabot PR"; watch_ok=no; }', 'merging no Dependabot PR"; }')
 def bad_watch_regex_merges_no_dependabot_pr(run):
     # jq fails on the bad line. That must not read as "no match".
     r = run([bump(3, "left-pad"), make_pr(7)], watch=BAD_WATCH)
+    assert r.rc == 1, r
     assert r.merged == [7], r
-    assert "#3: skip (bad regex in .github/dependabot-watch, or the check failed:" in r.out, r
+    assert "bad regex in .github/dependabot-watch: jq: error" in r.out, r
+    assert "#3: skip (Dependabot PR, and the watch list could not be used)" in r.out, r
 
 
-@case('merging no Dependabot PR)"; watch_ok=no; return', 'merging no Dependabot PR)"; return')
-def bad_watch_regex_turns_the_run_red(run):
-    r = run([bump(3, "left-pad"), bump(4, "react")], watch=BAD_WATCH)
-    assert_not_merged(r, rc=1, says="#4: skip (Dependabot PR, and the watch list could not be used)")
-    assert "the watch list could not be used (see above)" in r.out, r
+@case('watch_hits <<<"probe" >/dev/null 2>"$err" \\\n', 'true \\\n')
+def bad_watch_regex_is_found_with_no_dependabot_pr_open(run):
+    # A broken list must not wait for the next Dependabot PR to be seen.
+    r = run([make_pr(7)], watch=BAD_WATCH)
+    assert r.rc == 1, r
+    assert r.merged == [7], r
+    assert "bad regex in .github/dependabot-watch" in r.out, r
+
+
+@case('[$p[] | . as $re | $n | test($re)] | any', 'any($p[]; . as $re | $n | test($re))')
+def bad_watch_regex_after_a_line_that_matches_is_found(run):
+    # The first line matches every name. The bad line after it must still be tried.
+    r = run([make_pr(7)], watch=".\n^docs/(\n")
+    assert r.rc == 1, r
+    assert "bad regex in .github/dependabot-watch" in r.out, r
+
+
+@case('hits=$(watch_hits <<<"$names" 2>/dev/null)', 'hits=$(watch_hits <<<"$names" 2>/dev/null); hits=${hits:-ok:}')
+def failed_watch_check_never_reads_as_no_match(run):
+    # A fake jq fails for the per-PR check only: the start-of-run check of the list passes.
+    r = run([bump(5, "left-pad")], watch=WATCH, jq_fails_on="left-pad")
+    assert_not_merged(r, says="#5: skip (Dependabot update of a watched package: unknown, the check failed;")
 
 
 @case('if [ "$author" = "dependabot[bot]" ] && is_major', 'if [ "$author" = "dependabot[bot]" ] && [ -z "$watch" ] && is_major')
@@ -1305,15 +1339,21 @@ else
   echo "could not read .github/dependabot-watch: $(head -c 200 "$err"); merging no Dependabot PR"
   watch=""; watch_ok=no
 fi
-[ -z "$watch" ] || echo "watch list: $(tr '\n' ' ' <<<"$watch")"
-# Prints the names on stdin that match a line of the watch list, as "a, b". Fails on a bad
-# regex. jq's regex engine reads `^next$`, `^@aws-sdk/` and `\d` the way dependabot-heal's
+# Prints "ok:" and the names on stdin that match a line of the watch list: "ok:a, b", or "ok:"
+# alone when none does. Prints nothing and fails on a bad regex. Every line is tried on every
+# name. jq's regex engine reads `^next$`, `^@aws-sdk/` and `\d` the way dependabot-heal's
 # does; grep -E does not.
 watch_hits() {
   jq -Rrn --arg pats "$watch" '($pats | split("\n")) as $p
     | [inputs | select(length > 0)] | unique
-    | map(select(. as $n | any($p[]; . as $re | $n | test($re)))) | join(", ")'
+    | map(select(. as $n | [$p[] | . as $re | $n | test($re)] | any)) | "ok:" + join(", ")'
 }
+if [ -n "$watch" ]; then
+  echo "watch list: $(tr '\n' ' ' <<<"$watch")"
+  # Try every line once now, so a bad regex shows in a run with no Dependabot PR too.
+  watch_hits <<<"probe" >/dev/null 2>"$err" \
+    || { echo "bad regex in .github/dependabot-watch: $(head -c 200 "$err"); merging no Dependabot PR"; watch_ok=no; }
+fi
 
 # Every package name that Dependabot writes for a PR, one per line. $1 is the title; stdin is
 # the PR body and the commit messages. Sources: `dependency-name:` in the commit message, the
@@ -1348,12 +1388,13 @@ dep_names() {
     names=$(dep_names "$title" <<<"$body"$'\n'"$msgs")
     # Fail closed: no name read means the check saw nothing, not that nothing is watched.
     if [ -z "$names" ]; then echo "#$pr: skip (could not read which packages Dependabot updates; the repo has a watch list)"; return; fi
-    # A broken watch list must not read as "no match".
-    hits=$(watch_hits <<<"$names" 2>"$err"); rc=$?
-    if [ "$rc" != 0 ]; then
-      echo "#$pr: skip (bad regex in .github/dependabot-watch, or the check failed: $(head -c 200 "$err"); merging no Dependabot PR)"; watch_ok=no; return
+    # Only "ok:" alone lets the PR go on. A watched name stops it, and so does a check that
+    # printed nothing, so a failed check never reads as "no match".
+    hits=$(watch_hits <<<"$names" 2>/dev/null)
+    if [ "$hits" != "ok:" ]; then
+      hits=${hits#ok:}
+      echo "#$pr: skip (Dependabot update of a watched package: ${hits:-unknown, the check failed}; a person merges these)"; return
     fi
-    if [ -n "$hits" ]; then echo "#$pr: skip (Dependabot update of a watched package: $hits; a person merges these)"; return; fi
   fi
 """),
     (r"""if [ "$read_failed" != 0 ]; then echo "some PRs could not be read (see above); they were not merged"; exit 1; fi

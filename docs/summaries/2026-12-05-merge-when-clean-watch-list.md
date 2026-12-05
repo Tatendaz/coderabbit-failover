@@ -17,8 +17,8 @@ live. B: the job reads `.github/dependabot-watch` from the default branch and fa
   `updated-dependencies:` block, the "Updates" lines, the table, the title.
 - Added the watch-list read, `watch_hits` and `dep_names` to the script, and the check in
   `check_pr` after the major-update check.
-- Wrote 27 cases. Each has a mutant that it fails on. Ran the suite with bash 5.3 and with
-  `/bin/bash` 3.2: 245 passed on both.
+- Wrote 29 cases. Each has a mutant that it fails on. Ran the suite with bash 5.3 and with
+  `/bin/bash` 3.2: 249 passed on both.
 - Ran the v1.1.0 script and the new script on the real PR's data through the fake `gh`.
 - Made the branch ruleset and tested it with a probe branch and a temporary workflow on its own
   branch. Deleted both.
@@ -27,8 +27,12 @@ live. B: the job reads `.github/dependabot-watch` from the default branch and fa
 - jq's `test`, not `grep -E`: heal matches with Python's `re`, and jq's engine reads `\d` and
   groups the same way. A line that jq cannot compile fails the check, and the job then merges
   no Dependabot PR.
-- One check, at the first Dependabot PR, finds a bad regex. There is no separate check of the
-  file at the start of the run, so every line of the script has a case that fails without it.
+- The first version found a bad regex only when a Dependabot PR was checked. The backup review
+  of the PR said a broken list then stays green until the next Dependabot PR. Now the job tries
+  every line once at the start of the run.
+- `watch_hits` prints `ok:` before its answer. The PR goes on only for `ok:` alone, so a jq
+  that fails and prints nothing cannot read as "no match". One case runs a jq that fails for
+  one PR's check.
 - A missing file means "no list", as with `.github/merge-hold-paths`. Any other read error
   stops the Dependabot merges and ends the run red, but lets owner PRs go on.
 - The names come from every place Dependabot writes them, not from one. A source that reads

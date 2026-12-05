@@ -25,8 +25,11 @@ with 22 updates, 7 of them watched, was stopped by hand with a `needs-owner` lab
   merges of the run and turns it red. Owner PRs still merge. A PR with no readable name, or
   with commits that cannot be read, is not merged.
 - A repo with no watch file works as before, with one more API call per run.
-- `tests/merge_when_clean/test_merge_when_clean.py`: 27 new cases, each with a mutant
-  (245 tests in all). The fake `gh` serves the watch file and each PR's commits.
+- The job tries every line of the list once at the start of each run, so a bad regex shows
+  in a run with no Dependabot PR too. The check of a PR lets it go on only when jq answers
+  "no match". A jq that fails prints nothing, and the PR is then not merged.
+- `tests/merge_when_clean/test_merge_when_clean.py`: 29 new cases, each with a mutant
+  (249 tests in all). The fake `gh` serves the watch file and each PR's commits.
 - Ruleset `merge-when-clean branches` (id 28827275): target `refs/heads/merge-when-clean-v*`,
   rules `creation`, `update`, `deletion`, `non_fast_forward`, bypass for the repository admin
   role only. It is a repo setting.

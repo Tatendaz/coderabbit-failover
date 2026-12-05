@@ -279,7 +279,8 @@ The job does not merge a Dependabot PR when it cannot do the check:
 |---|---|---|
 | The file is missing (HTTP 404) | No watch list. Dependabot PRs merge as before. | green |
 | The file cannot be read (any other error) | Merges no Dependabot PR. Owner PRs go on. | red |
-| A line is a bad regex | Merges no Dependabot PR. Owner PRs go on. Seen when the first Dependabot PR is checked. | red |
+| A line is a bad regex | Merges no Dependabot PR. Owner PRs go on. Found at the start of each run, also with no Dependabot PR open. | red |
+| jq fails on the check of one PR | Does not merge that PR. | green |
 | The commits of a PR cannot be read | Does not merge that PR. | red |
 | No package name can be read from a PR | Does not merge that PR. | green |
 

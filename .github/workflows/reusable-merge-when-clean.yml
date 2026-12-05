@@ -23,14 +23,24 @@ name: Merge when clean (reusable)
 # PRs labelled `needs-owner` / `do-not-merge`, and PRs that touch database rules,
 # migrations, infra, the caller or this file, the zizmor config, or a path listed in the repo's optional
 # `.github/merge-hold-paths` (one regex per line, read from the default branch).
-# Owner decision 2026-10-25. Logic = template v7 plus the check-run review (v1.0.2); tests in
-# tests/merge_when_clean/test_merge_when_clean.py.
+# Owner decision 2026-10-25. Logic = template v7 plus the check-run review (v1.0.2) and the
+# dispatch after a merge (v1.1.0); tests in tests/merge_when_clean/test_merge_when_clean.py.
 #
 # The caller sets the triggers, the token permissions (contents/pull-requests write,
 # checks/statuses read) and the `status` success `if`. It must not set a concurrency group
 # named `merge-when-clean`: this job holds that group, and a caller holding it too deadlocks.
-# A merge made with GITHUB_TOKEN does not start other workflows, so a deploy that
-# runs `on: push` to the default branch will not fire after an automatic merge.
+#
+# After each merge the job sends one `repository_dispatch` event of type `merge-when-clean`
+# (v1.1.0). A merge made with GITHUB_TOKEN starts no `on: push` workflow, so without it the
+# default branch gets no CI run and no deploy. A workflow that must run after a merge adds:
+#
+#   repository_dispatch:
+#     types: [merge-when-clean]
+#
+# It then runs on the default branch's newest commit. That is the merge commit, unless another
+# commit landed first. `client_payload` holds `pr`, `sha` (the merge commit, or "" when it
+# could not be read), `head_sha` and `base`.
+# A dispatch that fails 3 times turns the run red: the PR is merged, but nothing ran on it.
 on:
   workflow_call:
     inputs:
@@ -110,6 +120,26 @@ jobs:
           # CodeRabbit's own check run: by name and by app (id 347564). A PR workflow can create a
           # check run with any name through GITHUB_TOKEN, but only as the `github-actions` app.
           is_cr='def is_cr: .name=="CodeRabbit" and .app.id==347564 and .app.slug=="coderabbitai";'
+
+          # GitHub starts no `on: push` workflow from a merge made with GITHUB_TOKEN, so the default
+          # branch would get no CI run and no deploy. `repository_dispatch` is one of the two events
+          # the token may start. Workflows that must run after a merge listen for this type and run
+          # on the default branch's newest commit.
+          notify() {
+            local pr=$1 head=$2 sha body try
+            # The merge commit, for the payload only. Empty when it cannot be read.
+            sha=$(gh api "repos/$REPO/pulls/$pr" --jq 'select(.merged==true) | .merge_commit_sha // ""') || sha=""
+            body=$(jq -nc --argjson pr "$pr" --arg sha "$sha" --arg head "$head" --arg base "$base" \
+              '{event_type:"merge-when-clean", client_payload:{pr:$pr, sha:$sha, head_sha:$head, base:$base}}')
+            for try in 1 2 3; do
+              if gh api -X POST "repos/$REPO/dispatches" --input - <<<"$body" >/dev/null; then
+                echo "#$pr: sent repository_dispatch merge-when-clean (merge commit ${sha:-unknown})"; return
+              fi
+              [ "$try" = 3 ] || sleep 5
+            done
+            echo "#$pr: merged, but the repository_dispatch failed 3 times; the workflows of $base did not start"
+            notify_failed=1
+          }
 
           check_pr() {
             local pr=$1 j sha title body summary author labels changed files paths rc runs total ci pending failed st bad fo fo_open cr crc reviewed gql decision more unresolved changes
@@ -194,11 +224,17 @@ jobs:
                || [ "$decision" = CHANGES_REQUESTED ] || [ "$changes" != 0 ] || [ "$more" != false ] || [ "$unresolved" != 0 ]; then
               echo "#$pr: not clean yet"; return
             fi
-            gh pr merge "$pr" --repo "$REPO" --squash --delete-branch --match-head-commit "$sha" \
-              && echo "#$pr: merged" || echo "#$pr: GitHub refused the merge"
+            if gh pr merge "$pr" --repo "$REPO" --squash --delete-branch --match-head-commit "$sha"; then
+              echo "#$pr: merged"; notify "$pr" "$sha"
+            else
+              echo "#$pr: GitHub refused the merge"
+            fi
           }
 
           # Oldest first, so a stacked PR's base merges before the PR built on it.
           read_failed=0
+          notify_failed=0
           while read -r pr; do check_pr "$pr" </dev/null; done < <(sort -n <<<"$prs")
+          if [ "$notify_failed" != 0 ]; then echo "a merge could not start the default branch's workflows (see above); run them by hand"; fi
           if [ "$read_failed" != 0 ]; then echo "some PRs could not be read (see above); they were not merged"; exit 1; fi
+          [ "$notify_failed" = 0 ] || exit 1

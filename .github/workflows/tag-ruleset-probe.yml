@@ -24,7 +24,7 @@ jobs:
       - name: Try to move and delete the probe tag
         shell: bash
         run: |
-          set -u
+          set +e -u
           before=$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq .object.sha)
           echo "before: $TAG -> $before"
           echo "== control: this token can create and delete a tag outside the pattern"

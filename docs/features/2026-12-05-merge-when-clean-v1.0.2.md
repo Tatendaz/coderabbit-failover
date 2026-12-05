@@ -20,11 +20,12 @@ Security PRs sat open from 2026-10-31. Run 47503181976 in `Tatendaz/quant-ai-mat
 - Not a review: a `skipped` or `neutral` run, a summary without that first line, and a run named
   `CodeRabbit` from another app. A PR workflow can create a check run with any name through
   `GITHUB_TOKEN`, but only as the `github-actions` app.
-- The review is read from the full check-run list, before the job keeps one run per name. A
-  same-named run from another app cannot replace CodeRabbit's own.
-- CodeRabbit's check run no longer satisfies "at least one CI check ran".
+- The job keeps the latest check run per name and app, not per name. A same-named run from
+  another app cannot replace CodeRabbit's own, and CodeRabbit's green run cannot hide a red
+  run of the same name from a workflow. That run is CI.
+- CodeRabbit's own check run no longer satisfies "at least one CI check ran".
 - The commit status path and the backup review path work as before.
-- 12 new test cases, each with its mutant. 132 tests pass with bash 5.3 and with `/bin/bash` 3.2.
+- 14 new test cases, each with its mutant. 136 tests pass with bash 5.3 and with `/bin/bash` 3.2.
 
 ## Notes
 Release: tag `merge-when-clean-v1.0.2`, move `merge-when-clean-v1`.

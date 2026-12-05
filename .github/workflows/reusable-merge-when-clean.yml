@@ -13,7 +13,8 @@ name: Merge when clean (reusable)
 #      its older commit status), or the owner's backup review (`review-failover` = success,
 #      posted by the owner). A CodeRabbit check run counts only from the CodeRabbit app
 #      itself, finished `success`, with a summary that starts "Result: Success - Review
-#      completed". Skipped or neutral runs, and a same-named run from another app, do not.
+#      completed". Skipped or neutral runs do not. A same-named run from another app is a
+#      CI check: it never counts as the review, and it blocks when it is not green.
 #   3. 0 unresolved review threads, no "changes requested" review, no merge conflicts,
 #      and at least one CI check ran. Anything it cannot read in full blocks the merge.
 # Covers only PRs that opt in: Dependabot PRs (not major updates), and the owner's PRs from a
@@ -106,8 +107,12 @@ jobs:
             [ "$seen" = no ]
           }
 
+          # CodeRabbit's own check run: by name and by app (id 347564). A PR workflow can create a
+          # check run with any name through GITHUB_TOKEN, but only as the `github-actions` app.
+          is_cr='def is_cr: .name=="CodeRabbit" and .app.id==347564 and .app.slug=="coderabbitai";'
+
           check_pr() {
-            local pr=$1 j sha title body summary author labels changed files paths rc raw runs total ci pending failed st bad fo fo_open cr crc reviewed gql decision more unresolved changes
+            local pr=$1 j sha title body summary author labels changed files paths rc runs total ci pending failed st bad fo fo_open cr crc reviewed gql decision more unresolved changes
             j=$(gh api "repos/$REPO/pulls/$pr") || { echo "#$pr: could not read the PR"; read_failed=1; return; }
             sha=$(jq -r .head.sha <<<"$j")
             title=$(jq -r '.title // ""' <<<"$j")
@@ -140,12 +145,13 @@ jobs:
             fi
             if [ "$(jq -r .mergeable_state <<<"$j")" = "dirty" ]; then echo "#$pr: merge conflicts"; return; fi
 
-            raw=$(gh api --paginate "repos/$REPO/commits/$sha/check-runs?per_page=100" --jq '.check_runs[]' | jq -s .) \
+            # Latest run per name and app: a run from one app must not hide a same-named run from another.
+            runs=$(gh api --paginate "repos/$REPO/commits/$sha/check-runs?per_page=100" --jq '.check_runs[]' \
+              | jq -s '[.[] | select(.name!="Merge when clean" and (.name | endswith(" / Merge when clean") | not))] | group_by([.name, .app.id]) | map(max_by(.started_at))') \
               || { echo "#$pr: could not read checks"; read_failed=1; return; }
-            runs=$(jq '[.[] | select(.name!="Merge when clean" and (.name | endswith(" / Merge when clean") | not))] | group_by(.name) | map(max_by(.started_at))' <<<"$raw")
             total=$(jq length <<<"$runs")
             # CodeRabbit's check run is the review, not CI: alone it must not pass "a CI check ran".
-            ci=$(jq '[.[] | select(.name!="CodeRabbit")] | length' <<<"$runs")
+            ci=$(jq "$is_cr"'[.[] | select(is_cr | not)] | length' <<<"$runs")
             pending=$(jq '[.[] | select(.status!="completed")] | length' <<<"$runs")
             failed=$(jq '[.[] | select(.status=="completed" and ((.conclusion // "") | IN("success","neutral","skipped") | not))] | length' <<<"$runs")
 
@@ -155,15 +161,13 @@ jobs:
             bad=$(jq '[.[] | select(.context!="CodeRabbit" and .context!="review-failover") | select(.state!="success")] | length' <<<"$st")
             fo=$(jq -r '[.[] | select(.context=="review-failover")][0] | "\(.state // "none") \(.creator.login // "-")"' <<<"$st")
             cr=$(jq -r '[.[] | select(.context=="CodeRabbit")][0] | "\(.state // "none") \(.creator.login // "-") \(.description // "")"' <<<"$st")
-            # CodeRabbit now reports its review as a check run. Read it from the full list, and only
-            # from the CodeRabbit app (id 347564): a PR workflow can create a check run with any name
-            # through GITHUB_TOKEN, but only as the `github-actions` app. The latest such run must
-            # be `success` and say "Review completed"; `skipped` (path filters, bot author) and
-            # `neutral` runs are green checks, not reviews.
-            crc=$(jq -r '[.[] | select(.name=="CodeRabbit" and .app.id==347564 and .app.slug=="coderabbitai")] | max_by(.started_at)
+            # CodeRabbit now reports its review as a check run. Its latest run must be `success` and
+            # say "Review completed"; `skipped` (path filters, bot author) and `neutral` runs are
+            # green checks, not reviews.
+            crc=$(jq -r "$is_cr"'[.[] | select(is_cr)][0]
                 | if . == null then "none"
                   elif .status=="completed" and .conclusion=="success" and ((.output.summary // "") | startswith("Result: Success - Review completed")) then "reviewed"
-                  else "no" end' <<<"$raw")
+                  else "no" end' <<<"$runs")
             reviewed=no
             [ "$fo" = "success $OWNER" ] && reviewed=yes
             case "$cr" in "success coderabbitai[bot] "*"Review completed"*) reviewed=yes;; esac

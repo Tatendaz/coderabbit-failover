@@ -546,7 +546,7 @@ def review_completed_must_start_the_summary(run):
     assert_not_merged(r, says="reviewed=no")
 
 
-@case(' and .app.id==347564 and .app.slug=="coderabbitai")]', ')]')
+@case(' and .app.id==347564 and .app.slug=="coderabbitai";', ';')
 def coderabbit_check_run_from_another_app_is_not_a_review(run):
     # A PR workflow can create a check run named `CodeRabbit` through GITHUB_TOKEN. It
     # belongs to the `github-actions` app, so it is a CI check and never a review.
@@ -568,7 +568,7 @@ def coderabbit_check_run_app_slug_is_pinned(run):
     assert_not_merged(r, says="reviewed=no")
 
 
-@case('.app.slug=="coderabbitai")] | max_by(.started_at)', '.app.slug=="coderabbitai")] | min_by(.started_at)')
+@case('map(max_by(.started_at))', 'map(min_by(.started_at))')
 def latest_coderabbit_check_run_counts(run):
     old = cr_check(started="2026-10-26T09:00:00Z")
     new = cr_skipped(CR_PATH_FILTERS)
@@ -577,15 +577,36 @@ def latest_coderabbit_check_run_counts(run):
     assert_not_merged(r, says="reviewed=no")
 
 
-@case("else \"no\" end' <<<\"$raw\")", "else \"no\" end' <<<\"$runs\")")
+@case('group_by([.name, .app.id])', 'group_by(.name)')
 def later_fake_check_run_does_not_hide_the_real_review(run):
-    # `runs` keeps one run per name. The review is read from the full list, so a same-named
-    # run from another app can neither pass as the review nor replace CodeRabbit's own.
+    # `runs` keeps the latest run per name and app, so a same-named run from another app
+    # can neither pass as the review nor replace CodeRabbit's own.
     fake = cr_check(app=ACTIONS_APP, started="2026-10-26T11:00:00Z")
     r = run([check_run_pr(5, cr_check(), fake)])
     assert r.merged == [5], r
     r = run([check_run_pr(5, cr_skipped(CR_BOT_AUTHOR), fake)])
     assert_not_merged(r, says="reviewed=no")
+
+
+@case('group_by([.name, .app.id])', 'group_by(.name)')
+def failed_same_named_check_from_another_app_blocks(run):
+    # CodeRabbit's later green run must not hide a red run of the same name from a workflow.
+    red = cr_check("failure", app=ACTIONS_APP, started="2026-10-26T09:00:00Z")
+    r = run([check_run_pr(5, red, cr_check())])
+    assert_not_merged(r, says="checks=3 pending=0 failed=1")
+    assert "reviewed=yes" in r.out, r
+    waiting = cr_check(None, app=ACTIONS_APP, status_="in_progress", started="2026-10-26T09:00:00Z")
+    r = run([check_run_pr(5, waiting, cr_check())])
+    assert_not_merged(r, says="checks=3 pending=1 failed=0")
+
+
+@case('select(is_cr | not)', 'select(.name!="CodeRabbit")')
+def same_named_check_from_another_app_is_ci(run):
+    # A workflow job named `CodeRabbit` is CI like any other job, so it passes "a CI check ran".
+    st = [status("review-failover", "success", OWNER, "critical=0 high=0 medium=0")]
+    r = run([make_pr(5, statuses=st, checks=[cr_check(app=ACTIONS_APP)])])
+    assert "checks=1 pending=0 failed=0" in r.out, r
+    assert r.merged == [5], r
 
 
 @case('.status=="completed" and .conclusion', '.conclusion')
@@ -727,7 +748,8 @@ def test_script_matches_template_v7_except_known_changes():
     CodeRabbit check-run review changed.
 
     v1.0.1 added the zizmor config to the protected paths. v1.0.2 counts CodeRabbit's
-    check-run review, and stops that check run from counting as "a CI check ran"."""
+    check-run review, stops that check run from counting as "a CI check ran", and keeps the
+    latest check run per name and app, not per name."""
     template = HERE / "fixtures/merge-when-clean-v7.yml"
     v7 = extract_script(template.read_text())
     v7 = v7.replace('select(.name!="Merge when clean")',
@@ -736,42 +758,42 @@ def test_script_matches_template_v7_except_known_changes():
                     r'^\.github/workflows/(reusable-)?merge-when-clean\.yml$|')
     v7 = v7.replace(r'|^\.github/merge-hold-paths$' + "'",
                     r'|^\.github/merge-hold-paths$|^(\.github/)?zizmor\.ya?ml$' + "'")
-    own = 'select(.name!="Merge when clean" and (.name | endswith(" / Merge when clean") | not))'
-    dedup = "'[.[] | " + own + "] | group_by(.name) | map(max_by(.started_at))'"
     for old, new in V102_CHANGES:
-        old, new = old.replace("<DEDUP>", dedup), new.replace("<DEDUP>", dedup)
         assert v7.count(old) == 1, old
         v7 = v7.replace(old, new)
     assert v7 == SCRIPT
 
 
-# v1.0.2, as (v7 text, new text). <DEDUP> is the jq filter that keeps the latest run per name.
+# v1.0.2, as (v7 text, new text).
 V102_CHANGES = [
-    (" paths rc runs total pending failed st bad fo fo_open cr reviewed gql ",
-     " paths rc raw runs total ci pending failed st bad fo fo_open cr crc reviewed gql "),
-    ("""  runs=$(gh api --paginate "repos/$REPO/commits/$sha/check-runs?per_page=100" --jq '.check_runs[]' \\
-    | jq -s <DEDUP>) \\
-    || { echo "#$pr: could not read checks"; read_failed=1; return; }
-  total=$(jq length <<<"$runs")
+    ("""check_pr() {
+  local pr=$1 j sha title body summary author labels changed files paths rc runs total pending """,
+     """# CodeRabbit's own check run: by name and by app (id 347564). A PR workflow can create a
+# check run with any name through GITHUB_TOKEN, but only as the `github-actions` app.
+is_cr='def is_cr: .name=="CodeRabbit" and .app.id==347564 and .app.slug=="coderabbitai";'
+
+check_pr() {
+  local pr=$1 j sha title body summary author labels changed files paths rc runs total ci pending """),
+    (" fo fo_open cr reviewed gql ", " fo fo_open cr crc reviewed gql "),
+    ("""  runs=$(gh api --paginate""",
+     """  # Latest run per name and app: a run from one app must not hide a same-named run from another.
+  runs=$(gh api --paginate"""),
+    ("group_by(.name)", "group_by([.name, .app.id])"),
+    ("""  total=$(jq length <<<"$runs")
 """,
-     """  raw=$(gh api --paginate "repos/$REPO/commits/$sha/check-runs?per_page=100" --jq '.check_runs[]' | jq -s .) \\
-    || { echo "#$pr: could not read checks"; read_failed=1; return; }
-  runs=$(jq <DEDUP> <<<"$raw")
-  total=$(jq length <<<"$runs")
+     """  total=$(jq length <<<"$runs")
   # CodeRabbit's check run is the review, not CI: alone it must not pass "a CI check ran".
-  ci=$(jq '[.[] | select(.name!="CodeRabbit")] | length' <<<"$runs")
+  ci=$(jq "$is_cr"'[.[] | select(is_cr | not)] | length' <<<"$runs")
 """),
     ("""  reviewed=no
 """,
-     """  # CodeRabbit now reports its review as a check run. Read it from the full list, and only
-  # from the CodeRabbit app (id 347564): a PR workflow can create a check run with any name
-  # through GITHUB_TOKEN, but only as the `github-actions` app. The latest such run must
-  # be `success` and say "Review completed"; `skipped` (path filters, bot author) and
-  # `neutral` runs are green checks, not reviews.
-  crc=$(jq -r '[.[] | select(.name=="CodeRabbit" and .app.id==347564 and .app.slug=="coderabbitai")] | max_by(.started_at)
+     """  # CodeRabbit now reports its review as a check run. Its latest run must be `success` and
+  # say "Review completed"; `skipped` (path filters, bot author) and `neutral` runs are
+  # green checks, not reviews.
+  crc=$(jq -r "$is_cr"'[.[] | select(is_cr)][0]
       | if . == null then "none"
         elif .status=="completed" and .conclusion=="success" and ((.output.summary // "") | startswith("Result: Success - Review completed")) then "reviewed"
-        else "no" end' <<<"$raw")
+        else "no" end' <<<"$runs")
   reviewed=no
 """),
     ("""*"Review completed"*) reviewed=yes;; esac

@@ -25,7 +25,10 @@ These are not a review:
 - A `success` run whose summary does not start with the "Review completed" result line.
 - A check run named `CodeRabbit` from another app. A PR workflow can create a check run with
   any name through `GITHUB_TOKEN`. That run belongs to the `github-actions` app, so the job
-  reads it as a CI check and never as a review.
+  reads it as a CI check and never as a review. It blocks the merge when it is not green.
+
+The job keeps the latest check run per name and app. A green run from one app cannot hide a red
+or running one with the same name from another app.
 
 CodeRabbit's check run is also not CI. A commit with that run and nothing else gets
 "no CI checks on this commit yet".

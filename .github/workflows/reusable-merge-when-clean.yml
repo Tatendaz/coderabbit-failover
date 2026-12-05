@@ -37,8 +37,9 @@ name: Merge when clean (reusable)
 #   repository_dispatch:
 #     types: [merge-when-clean]
 #
-# It then runs on the default branch's newest commit, the merge commit. `client_payload` holds
-# `pr`, `sha` (the merge commit, or "" when it could not be read), `head_sha` and `base`.
+# It then runs on the default branch's newest commit. That is the merge commit, unless another
+# commit landed first. `client_payload` holds `pr`, `sha` (the merge commit, or "" when it
+# could not be read), `head_sha` and `base`.
 # A dispatch that fails 3 times turns the run red: the PR is merged, but nothing ran on it.
 on:
   workflow_call:

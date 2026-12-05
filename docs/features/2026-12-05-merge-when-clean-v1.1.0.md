@@ -5,7 +5,8 @@
 
 ## Summary
 After each merge, the shared job sends one `repository_dispatch` event of type
-`merge-when-clean`. A workflow that listens for it runs on the merge commit.
+`merge-when-clean`. A workflow that listens for it runs on the default branch's newest commit,
+which is the merge commit unless another commit landed first.
 
 ## Why
 The job merges with `GITHUB_TOKEN`. GitHub starts no workflow from an event that this token

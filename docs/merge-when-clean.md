@@ -120,12 +120,22 @@ What the workflow sees:
 |---|---|---|
 | `github.event_name` | `repository_dispatch` | `push` |
 | `github.ref` | the default branch (`refs/heads/main`) | the pushed branch |
-| `github.sha` | the newest commit on the default branch when the event arrived: the merge commit | the pushed commit |
+| `github.sha` | the newest commit on the default branch when the event arrives | the pushed commit |
 | `github.event.client_payload` | `pr`, `sha`, `head_sha`, `base` | not set |
 
-`client_payload.sha` is the merge commit and `head_sha` is the PR's last commit. `sha` is `""`
-when the job could not read the merge commit; the event still goes out. Do not put a payload
-value in a `run:` line. Pass it through `env:`.
+`github.sha` is the merge commit in the usual case: the job sends the event right after the
+merge. A commit that lands on the default branch in between makes `github.sha` that later
+commit, and the run then covers both. `client_payload.sha` is always the merge commit and
+`head_sha` is the PR's last commit. `sha` is `""` when the job could not read the merge commit;
+the event still goes out. A workflow that must test the merge commit itself checks it out:
+
+```yaml
+- uses: actions/checkout@<sha>
+  with:
+    ref: ${{ github.event.client_payload.sha || github.sha }}
+```
+
+Do not put a payload value in a `run:` line. Pass it through `env:`.
 
 Check three things when you add the trigger:
 

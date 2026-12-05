@@ -7,13 +7,19 @@ review query, and `merge:<pr>` for `gh pr merge` ({} = merge works). A route is 
   {"json": obj}, {"pages": [obj, ...]}, {"raw": "text"}, {"error": "message"}.
 Without `--paginate` only the first page is served. `--jq` runs the real jq on each
 page, like gh does. A missing route fails loudly.
+
+Three more things, for what the script does after a merge:
+- `after-merge:repos/<repo>/pulls/<n>` is served in place of that path once `gh pr merge <n>`
+  is in the log.
+- A route with "fail_first": N fails its first N calls with its "error", then serves the rest.
+- A body sent with `--input -` is logged after the arguments, as "<<<" and the text.
 """
 import json
 import os
 import subprocess
 import sys
 
-VALUE_FLAGS = {"--jq", "-H", "-f", "-F", "--repo", "-R", "--match-head-commit"}
+VALUE_FLAGS = {"--jq", "-H", "-f", "-F", "--repo", "-R", "--match-head-commit", "-X", "--input"}
 
 
 def parse(argv):
@@ -35,11 +41,14 @@ def parse(argv):
 
 def main():
     argv = sys.argv[1:]
+    pos, opts = parse(argv)
+    with open(os.environ["FAKE_GH_LOG"]) as log:
+        before = [json.loads(line) for line in log.read().splitlines() if line]
+    entry = argv + (["<<<", sys.stdin.read()] if opts.get("--input") == ["-"] else [])
     with open(os.environ["FAKE_GH_LOG"], "a") as log:
-        log.write(json.dumps(argv) + "\n")
+        log.write(json.dumps(entry) + "\n")
     with open(os.environ["FAKE_GH_ROUTES"]) as f:
         routes = json.load(f)
-    pos, opts = parse(argv)
 
     if pos[:2] == ["pr", "merge"]:
         spec = routes.get(f"merge:{pos[2]}")
@@ -58,10 +67,17 @@ def main():
     if endpoint == "graphql":
         pr = next(v.split("=", 1)[1] for v in opts.get("-F", []) if v.startswith("pr="))
         endpoint = f"graphql:{pr}"
+    merged = {c[2] for c in before if c[:2] == ["pr", "merge"]}
+    if endpoint.rsplit("/", 1)[-1] in merged and f"after-merge:{endpoint}" in routes:
+        endpoint = f"after-merge:{endpoint}"
     spec = routes.get(endpoint)
     if spec is None:
         print(f"fake gh: no route for {endpoint}", file=sys.stderr)
         return 1
+    if "fail_first" in spec:
+        earlier = sum(1 for c in before if parse(c)[0][:2] == pos[:2])
+        if earlier >= spec["fail_first"]:
+            spec = {k: v for k, v in spec.items() if k != "error"}
     if "error" in spec:
         print(spec["error"], file=sys.stderr)
         return 1

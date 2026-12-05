@@ -8,6 +8,9 @@ on:
     branches: [main]
   push:
     branches: [main]
+  # Sent by the merge-when-clean job after it merges a PR. Its merge starts no `push` run.
+  repository_dispatch:
+    types: [merge-when-clean]
 
 permissions:
   contents: read

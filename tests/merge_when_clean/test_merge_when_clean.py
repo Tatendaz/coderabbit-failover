@@ -6,6 +6,9 @@ first on PATH, and runs the script the way GitHub runs `shell: bash`:
 
 Every case also names one small break in the script (a mutant). test_case_catches_mutant
 applies it and checks the case then fails, so a case that cannot fail is caught.
+
+A fake `sleep` is on PATH too. It logs the call and returns at once, so the wait between
+two dispatch tries costs no time.
 """
 import json
 import re
@@ -108,6 +111,14 @@ def status(context, state, login, description="", created="2026-10-26T10:00:00Z"
             "description": description, "created_at": created}
 
 
+DISPATCHES = f"repos/{REPO}/dispatches"
+
+
+def merge_sha(number):
+    """The merge commit GitHub makes for PR `number`: never the same as its head commit."""
+    return f"{number:039x}f"
+
+
 def dependabot_pr(number, title, body, **kw):
     return make_pr(number, author="dependabot[bot]", ref=f"dependabot/npm_and_yarn/x-{number}",
                    title=title, body=body, **kw)
@@ -116,6 +127,7 @@ def dependabot_pr(number, title, body, **kw):
 def routes_for(prs, hold=None, overrides=None):
     """hold: None = file missing (404), a string = its content, a dict = a raw route."""
     r = {f"repos/{REPO}": {"json": {"default_branch": "main"}}}
+    r[DISPATCHES] = {"raw": ""}  # GitHub answers 204 with no body
     r[f"repos/{REPO}/pulls"] = {"pages": [[{
         "number": p["number"],
         "draft": p["draft"],
@@ -144,6 +156,9 @@ def routes_for(prs, hold=None, overrides=None):
             {"total_count": len(p["checks"]), "check_runs": page} for page in pages]}
         r[f"repos/{REPO}/commits/{sha}/statuses"] = {"pages": [p["statuses"]]}
         r[f"merge:{n}"] = {}
+        # What the script reads once the PR is merged: the merge commit, for the dispatch payload.
+        r[f"after-merge:repos/{REPO}/pulls/{n}"] = {"json": {
+            "number": n, "merged": True, "merge_commit_sha": merge_sha(n)}}
         r[f"graphql:{n}"] = {"json": {"data": {"repository": {"pullRequest": {
             "reviewDecision": p["decision"],
             "latestOpinionatedReviews": {"nodes": [{"state": s} for s in p["opinions"]]},
@@ -158,9 +173,17 @@ class Result:
         self.rc, self.out, self.calls = rc, out, calls
         self.merged = [int(c[2]) for c in calls if c[:2] == ["pr", "merge"]]
         self.merge_calls = [c for c in calls if c[:2] == ["pr", "merge"]]
+        # Every `gh api -X POST repos/<repo>/dispatches --input -`, as the JSON body it sent.
+        self.dispatch_calls = [c for c in calls if c[:1] == ["api"] and DISPATCHES in c]
+        self.dispatches = [json.loads(c[c.index("<<<") + 1]) for c in self.dispatch_calls]
+        self.sleeps = [c[1] for c in calls if c[:1] == ["sleep"]]
+        # "merge 5", "dispatch 5", ... in the order the script made the calls.
+        self.order = [f"merge {c[2]}" if c[:2] == ["pr", "merge"]
+                      else f"dispatch {json.loads(c[c.index('<<<') + 1])['client_payload']['pr']}"
+                      for c in calls if c[:2] == ["pr", "merge"] or (c[:1] == ["api"] and DISPATCHES in c)]
 
     def __repr__(self):
-        return f"rc={self.rc} merged={self.merged}\n{self.out}"
+        return f"rc={self.rc} merged={self.merged} dispatches={self.dispatches}\n{self.out}"
 
 
 class Runner:
@@ -173,6 +196,9 @@ class Runner:
         gh = bindir / "gh"
         gh.write_text(f'#!/bin/sh\nexec python3 "{FAKE_GH}" "$@"\n')
         gh.chmod(0o755)
+        sleep = bindir / "sleep"
+        sleep.write_text('#!/bin/sh\nprintf \'["sleep","%s"]\\n\' "$1" >> "$FAKE_GH_LOG"\n')
+        sleep.chmod(0o755)
         self.bindir = bindir
 
     def __call__(self, prs, hold=None, overrides=None):
@@ -709,12 +735,149 @@ def reviews_read_failure_exits_1(run):
     _one_read_fails(run, "graphql:{n}")
 
 
-@case('&& echo "#$pr: merged" || echo "#$pr: GitHub refused the merge"', '; echo "#$pr: merged"')
+@case('--match-head-commit "$sha"; then', '--match-head-commit "$sha" || true; then')
 def refused_merge_is_reported(run):
     r = run([make_pr(5)], overrides={"merge:5": {"error": "GraphQL: Head branch was modified"}})
     assert r.rc == 0, r
     assert "#5: GitHub refused the merge" in r.out, r
     assert "#5: merged" not in r.out, r
+
+
+# After a merge: tell the default branch's workflows (v1.1.0)
+#
+# GitHub starts no `on: push` workflow from a merge made with GITHUB_TOKEN. The job sends one
+# `repository_dispatch` per merge, and workflows that must run after a merge listen for it.
+
+DISPATCH_DOWN = {"error": "gh: Server Error (HTTP 502)", "raw": ""}
+
+
+@case('echo "#$pr: merged"; notify "$pr" "$sha"', 'echo "#$pr: merged"')
+def merge_sends_one_repository_dispatch(run):
+    r = run([make_pr(5)])
+    assert r.rc == 0, r
+    assert r.merged == [5], r
+    assert len(r.dispatches) == 1, r
+    call = r.dispatch_calls[0]
+    assert call[call.index("-X") + 1] == "POST", r
+    assert "sent repository_dispatch merge-when-clean" in r.out, r
+
+
+@case('{event_type:"merge-when-clean",', '{event_type:"merged",')
+def dispatch_event_type_is_merge_when_clean(run):
+    # Callers filter on this name (`types: [merge-when-clean]`), so it is part of the contract.
+    r = run([make_pr(5)])
+    assert [d["event_type"] for d in r.dispatches] == ["merge-when-clean"], r
+
+
+@case('client_payload:{pr:$pr, sha:$sha, head_sha:$head, base:$base}',
+      'client_payload:{pr:$pr, sha:$head, head_sha:$head, base:$base}')
+def dispatch_payload_names_the_pr_and_both_commits(run):
+    r = run([make_pr(5)])
+    assert [d["client_payload"] for d in r.dispatches] == [
+        {"pr": 5, "sha": merge_sha(5), "head_sha": f"{5:040x}", "base": "main"}], r
+    assert f"(merge commit {merge_sha(5)})" in r.out, r
+
+
+@case('--argjson pr "$pr"', '--arg pr "$pr"')
+def dispatch_payload_pr_is_a_number(run):
+    r = run([make_pr(5)])
+    assert r.dispatches and r.dispatches[0]["client_payload"]["pr"] == 5, r
+    assert isinstance(r.dispatches[0]["client_payload"]["pr"], int), r
+
+
+@case('echo "#$pr: merged"; notify "$pr" "$sha"', 'echo "#$pr: merged"; [ "$pr" != 3 ] || notify "$pr" "$sha"')
+def each_merge_gets_its_own_dispatch_right_after_it(run):
+    # One event per merge, sent before the next PR is looked at, the way a push follows each
+    # merge by a person. The workflow then runs on that merge commit, not on a later one.
+    r = run([make_pr(12), make_pr(3)])
+    assert r.rc == 0, r
+    assert r.order == ["merge 3", "dispatch 3", "merge 12", "dispatch 12"], r
+    assert [d["client_payload"]["sha"] for d in r.dispatches] == [merge_sha(3), merge_sha(12)], r
+
+
+@case('echo "#$pr: not clean yet"; return', 'echo "#$pr: not clean yet"; notify "$pr" "$sha"; return')
+def no_dispatch_for_a_pr_that_is_not_merged(run):
+    r = run([make_pr(5, checks=[check("CI", conclusion="failure")])])
+    assert_not_merged(r, says="#5: not clean yet")
+    assert r.dispatches == [], r
+
+
+@case('--match-head-commit "$sha"; then', '--match-head-commit "$sha" || true; then')
+def no_dispatch_when_github_refuses_the_merge(run):
+    r = run([make_pr(5)], overrides={"merge:5": {"error": "GraphQL: Head branch was modified"}})
+    assert r.rc == 0, r
+    assert r.dispatches == [], r
+
+
+@case("|| sha=\"\"\n", "|| return\n")
+def dispatch_still_goes_out_when_the_merge_commit_cannot_be_read(run):
+    # The merge is done either way. The event matters more than the sha in its payload.
+    r = run([make_pr(5)], overrides={
+        f"after-merge:repos/{REPO}/pulls/5": {"error": "gh: Server Error (HTTP 502)"}})
+    assert r.rc == 0, r
+    assert [d["client_payload"] for d in r.dispatches] == [
+        {"pr": 5, "sha": "", "head_sha": f"{5:040x}", "base": "main"}], r
+    assert "(merge commit unknown)" in r.out, r
+
+
+@case("'select(.merged==true) | .merge_commit_sha // \"\"'", "'.merge_commit_sha // \"\"'")
+def merge_commit_is_not_read_from_a_pr_github_does_not_show_as_merged(run):
+    # Before the merge, `merge_commit_sha` is GitHub's test merge commit. It is not on the branch.
+    r = run([make_pr(5)], overrides={f"after-merge:repos/{REPO}/pulls/5": {"json": {
+        "number": 5, "merged": False, "merge_commit_sha": "7" * 40}}})
+    assert r.rc == 0, r
+    assert [d["client_payload"]["sha"] for d in r.dispatches] == [""], r
+
+
+@case('for try in 1 2 3; do', 'for try in 1; do')
+def failed_dispatch_is_tried_again(run):
+    r = run([make_pr(5)], overrides={DISPATCHES: dict(DISPATCH_DOWN, fail_first=2)})
+    assert r.rc == 0, r
+    assert len(r.dispatch_calls) == 3, r
+    assert r.sleeps == ["5", "5"], r
+    assert "#5: sent repository_dispatch merge-when-clean" in r.out, r
+    assert "failed 3 times" not in r.out, r
+
+
+@case('echo "#$pr: sent repository_dispatch merge-when-clean (merge commit ${sha:-unknown})"; return',
+      'echo "#$pr: sent repository_dispatch merge-when-clean (merge commit ${sha:-unknown})"')
+def dispatch_is_sent_once_when_it_works(run):
+    r = run([make_pr(5)])
+    assert len(r.dispatch_calls) == 1, r
+    assert r.sleeps == [], r
+    assert "failed 3 times" not in r.out, r
+
+
+@case('[ "$notify_failed" = 0 ] || exit 1', 'true')
+def dispatch_that_keeps_failing_turns_the_run_red(run):
+    # The PR is merged and nothing ran on the default branch: that must not look like success.
+    r = run([make_pr(5)], overrides={DISPATCHES: DISPATCH_DOWN})
+    assert r.rc == 1, r
+    assert r.merged == [5], r
+    assert len(r.dispatch_calls) == 3, r
+    assert r.sleeps == ["5", "5"], r
+    assert "#5: merged, but the repository_dispatch failed 3 times" in r.out, r
+    assert "a merge could not start the default branch's workflows" in r.out, r
+
+
+@case('notify_failed=1\n', 'exit 1\n')
+def failed_dispatch_does_not_stop_the_next_pr(run):
+    r = run([make_pr(3), make_pr(7)], overrides={DISPATCHES: dict(DISPATCH_DOWN, fail_first=3)})
+    assert r.rc == 1, r
+    assert r.merged == [3, 7], r
+    assert r.order == ["merge 3", "dispatch 3", "dispatch 3", "dispatch 3", "merge 7", "dispatch 7"], r
+    assert "#7: sent repository_dispatch merge-when-clean" in r.out, r
+
+
+@case('if [ "$notify_failed" != 0 ]; then echo "a merge could not start', 'if false; then echo "a merge could not start')
+def failed_dispatch_and_failed_read_are_both_reported(run):
+    prs = [make_pr(3), make_pr(7)]
+    r = run(prs, overrides={DISPATCHES: DISPATCH_DOWN,
+                            f"repos/{REPO}/commits/{prs[1]['sha']}/statuses": {"error": "gh: Server Error (HTTP 502)"}})
+    assert r.rc == 1, r
+    assert r.merged == [3], r
+    assert "a merge could not start the default branch's workflows" in r.out, r
+    assert "some PRs could not be read" in r.out, r
 
 
 # ---------- runners ----------
@@ -744,12 +907,13 @@ def test_workflow_is_reusable_and_pins_nothing_from_the_caller():
 
 
 def test_script_matches_template_v7_except_known_changes():
-    """The logic is template v7; only the own-check filter, the protected path list and the
-    CodeRabbit check-run review changed.
+    """The logic is template v7; only the own-check filter, the protected path list, the
+    CodeRabbit check-run review and the dispatch after a merge changed.
 
     v1.0.1 added the zizmor config to the protected paths. v1.0.2 counts CodeRabbit's
     check-run review, stops that check run from counting as "a CI check ran", and keeps the
-    latest check run per name and app, not per name."""
+    latest check run per name and app, not per name. v1.1.0 sends a `repository_dispatch`
+    after each merge and turns the run red when that fails."""
     template = HERE / "fixtures/merge-when-clean-v7.yml"
     v7 = extract_script(template.read_text())
     v7 = v7.replace('select(.name!="Merge when clean")',
@@ -758,7 +922,7 @@ def test_script_matches_template_v7_except_known_changes():
                     r'^\.github/workflows/(reusable-)?merge-when-clean\.yml$|')
     v7 = v7.replace(r'|^\.github/merge-hold-paths$' + "'",
                     r'|^\.github/merge-hold-paths$|^(\.github/)?zizmor\.ya?ml$' + "'")
-    for old, new in V102_CHANGES:
+    for old, new in V102_CHANGES + V110_CHANGES:
         assert v7.count(old) == 1, old
         v7 = v7.replace(old, new)
     assert v7 == SCRIPT
@@ -802,4 +966,53 @@ check_pr() {
   [ "$crc" = reviewed ] && reviewed=yes
 """),
     ('if [ "$total" = 0 ]; then echo "#$pr: no CI', 'if [ "$ci" = 0 ]; then echo "#$pr: no CI'),
+]
+
+
+# v1.1.0, as (v7 text after the v1.0.2 changes, new text).
+V110_CHANGES = [
+    ("""check_pr() {
+""",
+     """# GitHub starts no `on: push` workflow from a merge made with GITHUB_TOKEN, so the default
+# branch would get no CI run and no deploy. `repository_dispatch` is one of the two events
+# the token may start. Workflows that must run after a merge listen for this type and run
+# on the default branch's newest commit.
+notify() {
+  local pr=$1 head=$2 sha body try
+  # The merge commit, for the payload only. Empty when it cannot be read.
+  sha=$(gh api "repos/$REPO/pulls/$pr" --jq 'select(.merged==true) | .merge_commit_sha // ""') || sha=""
+  body=$(jq -nc --argjson pr "$pr" --arg sha "$sha" --arg head "$head" --arg base "$base" \\
+    '{event_type:"merge-when-clean", client_payload:{pr:$pr, sha:$sha, head_sha:$head, base:$base}}')
+  for try in 1 2 3; do
+    if gh api -X POST "repos/$REPO/dispatches" --input - <<<"$body" >/dev/null; then
+      echo "#$pr: sent repository_dispatch merge-when-clean (merge commit ${sha:-unknown})"; return
+    fi
+    [ "$try" = 3 ] || sleep 5
+  done
+  echo "#$pr: merged, but the repository_dispatch failed 3 times; the workflows of $base did not start"
+  notify_failed=1
+}
+
+check_pr() {
+"""),
+    ("""  gh pr merge "$pr" --repo "$REPO" --squash --delete-branch --match-head-commit "$sha" \\
+    && echo "#$pr: merged" || echo "#$pr: GitHub refused the merge"
+""",
+     """  if gh pr merge "$pr" --repo "$REPO" --squash --delete-branch --match-head-commit "$sha"; then
+    echo "#$pr: merged"; notify "$pr" "$sha"
+  else
+    echo "#$pr: GitHub refused the merge"
+  fi
+"""),
+    ("""read_failed=0
+""",
+     """read_failed=0
+notify_failed=0
+"""),
+    ("""if [ "$read_failed" != 0 ]; then echo "some PRs could not be read (see above); they were not merged"; exit 1; fi
+""",
+     """if [ "$notify_failed" != 0 ]; then echo "a merge could not start the default branch's workflows (see above); run them by hand"; fi
+if [ "$read_failed" != 0 ]; then echo "some PRs could not be read (see above); they were not merged"; exit 1; fi
+[ "$notify_failed" = 0 ] || exit 1
+"""),
 ]

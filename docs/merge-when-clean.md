@@ -145,8 +145,12 @@ Allow the one line in the calling repo's `.github/zizmor.yml`, by its line numbe
 rules:
   dangerous-triggers:
     ignore:
-      - merge-when-clean.yml:18    # the line that holds `workflow_run:`
+      - merge-when-clean.yml:18    # the line that holds `workflow_run:` in that repo's file
 ```
+
+Use the number from the repo's own file: `grep -n '^  workflow_run:' .github/workflows/merge-when-clean.yml`.
+It is 18 in the 24 caller files today. They carry a header comment that the short example
+above leaves out; in that example the line is 8.
 
 Do not use an inline `# zizmor: ignore[dangerous-triggers]` comment. With zizmor 1.31.1 the
 comment on the `workflow_run:` line also hid a `pull_request_target` trigger added to the same

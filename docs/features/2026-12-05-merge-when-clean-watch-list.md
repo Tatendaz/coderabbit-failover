@@ -28,8 +28,10 @@ with 22 updates, 7 of them watched, was stopped by hand with a `needs-owner` lab
 - The job tries every line of the list once when it has read the file, so a bad regex shows
   in a run that checks only owner PRs too. A run with no PR to check ends before the read. The check of a PR lets it go on only when jq answers
   "no match". A jq that fails prints nothing, and the PR is then not merged.
-- `tests/merge_when_clean/test_merge_when_clean.py`: 29 new cases, each with a mutant
-  (249 tests in all). The fake `gh` serves the watch file and each PR's commits.
+- `.github/dependabot-watch` is now a protected path, like `.github/merge-hold-paths`: the
+  job never merges a PR that changes it.
+- `tests/merge_when_clean/test_merge_when_clean.py`: 30 new cases, each with a mutant
+  (251 tests in all). The fake `gh` serves the watch file and each PR's commits.
 - Ruleset `merge-when-clean branches` (id 28827275): target `refs/heads/merge-when-clean-v*`,
   rules `creation`, `update`, `deletion`, `non_fast_forward`, bypass for the repository admin
   role only. It is a repo setting.

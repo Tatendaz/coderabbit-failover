@@ -1104,6 +1104,14 @@ def watch_lines_are_trimmed(run):
         assert_not_merged(r, says="watched package: next;")
 
 
+@case('|^\\.github/dependabot-watch$', '')
+def watch_list_file_skipped(run):
+    # The list is a control. A PR must not take a package off it and then merge by itself.
+    for files in [[[".github/dependabot-watch", ""]], [["notes/old-watch.txt", ".github/dependabot-watch"]]]:
+        r = run([make_pr(5, files=files)], watch=WATCH)
+        assert_not_merged(r, says="#5: skip (touches files the owner merges")
+
+
 # A watch list that cannot be used: merge no Dependabot PR, and end red
 
 WATCH_DOWN = {"error": "gh: Server Error (HTTP 500)"}
@@ -1215,8 +1223,8 @@ def test_script_matches_template_v7_except_known_changes():
     check-run review, stops that check run from counting as "a CI check ran", and keeps the
     latest check run per name and app, not per name. v1.1.0 sends a `repository_dispatch`
     after each merge and turns the run red when that fails. v1.2.0 reads the repo's
-    `.github/dependabot-watch` and leaves a Dependabot PR that names a watched package to a
-    person."""
+    `.github/dependabot-watch`, leaves a Dependabot PR that names a watched package to a
+    person, and adds that file to the protected paths."""
     template = HERE / "fixtures/merge-when-clean-v7.yml"
     v7 = extract_script(template.read_text())
     v7 = v7.replace('select(.name!="Merge when clean")',
@@ -1374,6 +1382,7 @@ dep_names() {
 # 0 when any "from A to B" in the text changes the major version (or the minor of a 0.x).
 """),
     (" author labels changed files ", " author labels msgs names hits changed files "),
+    (r"""|^(\.github/)?zizmor\.ya?ml$'""", r"""|^(\.github/)?zizmor\.ya?ml$|^\.github/dependabot-watch$'"""),
     (r"""    echo "#$pr: skip (Dependabot major update; a person merges these)"; return
   fi
 """,

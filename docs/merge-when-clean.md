@@ -272,6 +272,10 @@ What the job does on each run:
 A run with no PR to check (no Dependabot PR and no owner PR that opted in) ends before it
 reads the file, so it does not see a broken list. Nothing can merge in such a run.
 
+The job never merges a PR that changes `.github/dependabot-watch`, also not one from the
+owner's `security/` branch or with the `automerge` label. The owner merges those, so no PR can
+take a package off the list and then merge by itself.
+
 The watch list applies to Dependabot PRs only. The owner's `security/` and `automerge` PRs are
 not checked against it. A repo with no file works as before, and the job does not read the
 commits there.

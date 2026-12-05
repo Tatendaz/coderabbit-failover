@@ -17,8 +17,8 @@ live. B: the job reads `.github/dependabot-watch` from the default branch and fa
   `updated-dependencies:` block, the "Updates" lines, the table, the title.
 - Added the watch-list read, `watch_hits` and `dep_names` to the script, and the check in
   `check_pr` after the major-update check.
-- Wrote 29 cases. Each has a mutant that it fails on. Ran the suite with bash 5.3 and with
-  `/bin/bash` 3.2: 249 passed on both.
+- Wrote 30 cases. Each has a mutant that it fails on. Ran the suite with bash 5.3 and with
+  `/bin/bash` 3.2: 251 passed on both.
 - Ran the v1.1.0 script and the new script on the real PR's data through the fake `gh`.
 - Made the branch ruleset and tested it with a probe branch and a temporary workflow on its own
   branch. Deleted both.
@@ -39,4 +39,6 @@ live. B: the job reads `.github/dependabot-watch` from the default branch and fa
 - The names come from every place Dependabot writes them, not from one. A source that reads
   too much holds a PR for a person. A source that reads too little would merge it.
 - Version 1.2.0, not 1.1.1: the job reads a new file.
+- The third backup review found that an owner PR could change the watch list and merge by
+  itself. The file is now on the protected-path list.
 - The lockfile is not read. That check lives in dependabot-heal.

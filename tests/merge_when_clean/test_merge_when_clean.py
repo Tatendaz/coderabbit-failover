@@ -76,6 +76,33 @@ def check(name, status_="completed", conclusion="success", started="2026-10-26T1
     return {"name": name, "status": status_, "conclusion": conclusion, "started_at": started}
 
 
+CR_APP = {"id": 347564, "slug": "coderabbitai"}
+ACTIONS_APP = {"id": 15368, "slug": "github-actions"}
+CR_REVIEWED = ("Result: Success - Review completed\nRun ID: `636ad464`\n"
+               "CodeRabbit Review: [Open CodeRabbit Review](https://app.coderabbit.ai/x)\n\n"
+               "| Step | Status | Time |\n| --- | --- | --- |\n| Publish review results | Completed | 9s |")
+CR_PATH_FILTERS = "Path filters excluded 1 file from this review"
+CR_BOT_AUTHOR = "Review skipped: bot user not eligible for review"
+
+
+def cr_check(conclusion="success", summary=CR_REVIEWED, title="Finished", app=None,
+             status_="completed", started="2026-10-26T10:05:00Z"):
+    """CodeRabbit's check run, as the API returns it on a reviewed commit."""
+    c = check("CodeRabbit", status_, conclusion, started)
+    c["app"] = dict(CR_APP if app is None else app)
+    c["output"] = {"title": title, "summary": summary}
+    return c
+
+
+def cr_skipped(reason):
+    return cr_check("skipped", f"Result: Skipped - {reason}", title=reason)
+
+
+def check_run_pr(number, *cr_runs, **kw):
+    """A PR whose only review signal is the given CodeRabbit check run(s): no commit status."""
+    return make_pr(number, statuses=[], checks=[check("CI")] + list(cr_runs), **kw)
+
+
 def status(context, state, login, description="", created="2026-10-26T10:00:00Z"):
     return {"context": context, "state": state, "creator": {"login": login},
             "description": description, "created_at": created}
@@ -401,10 +428,18 @@ def failed_check_not_merged(run):
     assert_not_merged(r, says="#5: not clean yet")
 
 
-@case('if [ "$total" = 0 ]; then', 'if false; then')
+@case('if [ "$ci" = 0 ]; then', 'if false; then')
 def zero_checks_not_merged(run):
     r = run([make_pr(5, checks=[])])
     assert_not_merged(r, says="#5: no CI checks on this commit yet")
+
+
+@case('if [ "$ci" = 0 ]; then', 'if [ "$total" = 0 ]; then')
+def coderabbit_check_run_alone_is_not_ci(run):
+    # The review check run finishes on its own; it must not stand in for "a CI check ran".
+    r = run([make_pr(5, statuses=[], checks=[cr_check()])])
+    assert_not_merged(r, says="#5: no CI checks on this commit yet")
+    assert "checks=1 pending=0 failed=0" in r.out and "reviewed=yes" in r.out, r
 
 
 @case('select(.name!="Merge when clean" and (.name | endswith(" / Merge when clean") | not))',
@@ -465,6 +500,98 @@ def coderabbit_review_skipped_is_not_a_review(run):
 def coderabbit_status_from_another_user_is_not_a_review(run):
     st = [status("CodeRabbit", "success", "mallory", "Review completed")]
     r = run([make_pr(5, statuses=st)])
+    assert_not_merged(r, says="reviewed=no")
+
+
+# CodeRabbit's review as a check run (v1.0.2)
+
+@case('[ "$crc" = reviewed ] && reviewed=yes', 'true')
+def coderabbit_check_run_review_merges(run):
+    r = run([check_run_pr(5, cr_check())])
+    assert r.rc == 0, r
+    assert "reviewed=yes" in r.out, r
+    assert r.merged == [5], r
+
+
+@case('.conclusion=="success" and ((.output', '(.conclusion | IN("success","skipped")) and ((.output')
+def coderabbit_check_run_skipped_is_not_a_review(run):
+    # What CodeRabbit posts for lockfile-only PRs and for Dependabot PRs, then the same
+    # conclusion under a summary that would pass, so the conclusion alone must stop it.
+    for cr in [cr_skipped(CR_PATH_FILTERS), cr_skipped(CR_BOT_AUTHOR), cr_skipped("Review skipped"),
+               cr_check("skipped")]:
+        r = run([check_run_pr(5, cr)])
+        assert_not_merged(r, says="reviewed=no")
+        assert "checks=2 pending=0 failed=0" in r.out, r
+
+
+@case('.conclusion=="success" and ((.output', '(.conclusion | IN("success","neutral")) and ((.output')
+def coderabbit_check_run_neutral_is_not_a_review(run):
+    r = run([check_run_pr(5, cr_check("neutral"))])
+    assert_not_merged(r, says="reviewed=no")
+    assert "checks=2 pending=0 failed=0" in r.out, r
+
+
+@case('startswith("Result: Success - Review completed")', 'startswith("Result: Success")')
+def coderabbit_check_run_without_review_completed_is_not_a_review(run):
+    for summary in ["Result: Success - Review skipped", "Result: Success - Review rate limited",
+                    "Result: Success", "", None]:
+        r = run([check_run_pr(5, cr_check(summary=summary))])
+        assert_not_merged(r, says="reviewed=no")
+
+
+@case('startswith("Result: Success - Review completed")', 'contains("Review completed")')
+def review_completed_must_start_the_summary(run):
+    # Text further down a summary is not the result line.
+    r = run([check_run_pr(5, cr_check(summary="Result: Success - Review skipped\nLast run: Review completed"))])
+    assert_not_merged(r, says="reviewed=no")
+
+
+@case(' and .app.id==347564 and .app.slug=="coderabbitai")]', ')]')
+def coderabbit_check_run_from_another_app_is_not_a_review(run):
+    # A PR workflow can create a check run named `CodeRabbit` through GITHUB_TOKEN. It
+    # belongs to the `github-actions` app, so it is a CI check and never a review.
+    r = run([check_run_pr(5, cr_check(app=ACTIONS_APP))])
+    assert_not_merged(r, says="reviewed=no")
+    r = run([check_run_pr(5, {k: v for k, v in cr_check().items() if k != "app"})])
+    assert_not_merged(r, says="reviewed=no")
+
+
+@case(' and .app.id==347564', '')
+def coderabbit_check_run_app_id_is_pinned(run):
+    r = run([check_run_pr(5, cr_check(app={"id": 999999, "slug": "coderabbitai"}))])
+    assert_not_merged(r, says="reviewed=no")
+
+
+@case(' and .app.slug=="coderabbitai"', '')
+def coderabbit_check_run_app_slug_is_pinned(run):
+    r = run([check_run_pr(5, cr_check(app={"id": 347564, "slug": "coderabbitai-clone"}))])
+    assert_not_merged(r, says="reviewed=no")
+
+
+@case('.app.slug=="coderabbitai")] | max_by(.started_at)', '.app.slug=="coderabbitai")] | min_by(.started_at)')
+def latest_coderabbit_check_run_counts(run):
+    old = cr_check(started="2026-10-26T09:00:00Z")
+    new = cr_skipped(CR_PATH_FILTERS)
+    new["started_at"] = "2026-10-26T11:00:00Z"
+    r = run([check_run_pr(5, old, new)])
+    assert_not_merged(r, says="reviewed=no")
+
+
+@case("else \"no\" end' <<<\"$raw\")", "else \"no\" end' <<<\"$runs\")")
+def later_fake_check_run_does_not_hide_the_real_review(run):
+    # `runs` keeps one run per name. The review is read from the full list, so a same-named
+    # run from another app can neither pass as the review nor replace CodeRabbit's own.
+    fake = cr_check(app=ACTIONS_APP, started="2026-10-26T11:00:00Z")
+    r = run([check_run_pr(5, cr_check(), fake)])
+    assert r.merged == [5], r
+    r = run([check_run_pr(5, cr_skipped(CR_BOT_AUTHOR), fake)])
+    assert_not_merged(r, says="reviewed=no")
+
+
+@case('.status=="completed" and .conclusion', '.conclusion')
+def coderabbit_check_run_still_running_is_not_a_review(run):
+    # GitHub clears the conclusion when a run restarts; this one kept it, so the status must stop it.
+    r = run([check_run_pr(5, cr_check(status_="in_progress"))])
     assert_not_merged(r, says="reviewed=no")
 
 
@@ -596,9 +723,11 @@ def test_workflow_is_reusable_and_pins_nothing_from_the_caller():
 
 
 def test_script_matches_template_v7_except_known_changes():
-    """The logic is template v7; only the own-check filter and the protected path list changed.
+    """The logic is template v7; only the own-check filter, the protected path list and the
+    CodeRabbit check-run review changed.
 
-    v1.0.1 added the zizmor config to the protected paths."""
+    v1.0.1 added the zizmor config to the protected paths. v1.0.2 counts CodeRabbit's
+    check-run review, and stops that check run from counting as "a CI check ran"."""
     template = HERE / "fixtures/merge-when-clean-v7.yml"
     v7 = extract_script(template.read_text())
     v7 = v7.replace('select(.name!="Merge when clean")',
@@ -607,4 +736,48 @@ def test_script_matches_template_v7_except_known_changes():
                     r'^\.github/workflows/(reusable-)?merge-when-clean\.yml$|')
     v7 = v7.replace(r'|^\.github/merge-hold-paths$' + "'",
                     r'|^\.github/merge-hold-paths$|^(\.github/)?zizmor\.ya?ml$' + "'")
+    own = 'select(.name!="Merge when clean" and (.name | endswith(" / Merge when clean") | not))'
+    dedup = "'[.[] | " + own + "] | group_by(.name) | map(max_by(.started_at))'"
+    for old, new in V102_CHANGES:
+        old, new = old.replace("<DEDUP>", dedup), new.replace("<DEDUP>", dedup)
+        assert v7.count(old) == 1, old
+        v7 = v7.replace(old, new)
     assert v7 == SCRIPT
+
+
+# v1.0.2, as (v7 text, new text). <DEDUP> is the jq filter that keeps the latest run per name.
+V102_CHANGES = [
+    (" paths rc runs total pending failed st bad fo fo_open cr reviewed gql ",
+     " paths rc raw runs total ci pending failed st bad fo fo_open cr crc reviewed gql "),
+    ("""  runs=$(gh api --paginate "repos/$REPO/commits/$sha/check-runs?per_page=100" --jq '.check_runs[]' \\
+    | jq -s <DEDUP>) \\
+    || { echo "#$pr: could not read checks"; read_failed=1; return; }
+  total=$(jq length <<<"$runs")
+""",
+     """  raw=$(gh api --paginate "repos/$REPO/commits/$sha/check-runs?per_page=100" --jq '.check_runs[]' | jq -s .) \\
+    || { echo "#$pr: could not read checks"; read_failed=1; return; }
+  runs=$(jq <DEDUP> <<<"$raw")
+  total=$(jq length <<<"$runs")
+  # CodeRabbit's check run is the review, not CI: alone it must not pass "a CI check ran".
+  ci=$(jq '[.[] | select(.name!="CodeRabbit")] | length' <<<"$runs")
+"""),
+    ("""  reviewed=no
+""",
+     """  # CodeRabbit now reports its review as a check run. Read it from the full list, and only
+  # from the CodeRabbit app (id 347564): a PR workflow can create a check run with any name
+  # through GITHUB_TOKEN, but only as the `github-actions` app. The latest such run must
+  # be `success` and say "Review completed"; `skipped` (path filters, bot author) and
+  # `neutral` runs are green checks, not reviews.
+  crc=$(jq -r '[.[] | select(.name=="CodeRabbit" and .app.id==347564 and .app.slug=="coderabbitai")] | max_by(.started_at)
+      | if . == null then "none"
+        elif .status=="completed" and .conclusion=="success" and ((.output.summary // "") | startswith("Result: Success - Review completed")) then "reviewed"
+        else "no" end' <<<"$raw")
+  reviewed=no
+"""),
+    ("""*"Review completed"*) reviewed=yes;; esac
+""",
+     """*"Review completed"*) reviewed=yes;; esac
+  [ "$crc" = reviewed ] && reviewed=yes
+"""),
+    ('if [ "$total" = 0 ]; then echo "#$pr: no CI', 'if [ "$ci" = 0 ]; then echo "#$pr: no CI'),
+]

@@ -9,8 +9,11 @@ name: Merge when clean (reusable)
 #
 # Merges an open PR into the default branch once it is clean on its head commit:
 #   1. every check run and commit status finished green,
-#   2. a real review ran on that commit: CodeRabbit "Review completed", or the
-#      owner's backup review (`review-failover` = success, posted by the owner),
+#   2. a real review ran on that commit: CodeRabbit "Review completed" (its check run, or
+#      its older commit status), or the owner's backup review (`review-failover` = success,
+#      posted by the owner). A CodeRabbit check run counts only from the CodeRabbit app
+#      itself, finished `success`, with a summary that starts "Result: Success - Review
+#      completed". Skipped or neutral runs, and a same-named run from another app, do not.
 #   3. 0 unresolved review threads, no "changes requested" review, no merge conflicts,
 #      and at least one CI check ran. Anything it cannot read in full blocks the merge.
 # Covers only PRs that opt in: Dependabot PRs (not major updates), and the owner's PRs from a
@@ -19,7 +22,8 @@ name: Merge when clean (reusable)
 # PRs labelled `needs-owner` / `do-not-merge`, and PRs that touch database rules,
 # migrations, infra, the caller or this file, the zizmor config, or a path listed in the repo's optional
 # `.github/merge-hold-paths` (one regex per line, read from the default branch).
-# Owner decision 2026-10-25. Logic = template v7; tests in tests/merge_when_clean/test_merge_when_clean.py.
+# Owner decision 2026-10-25. Logic = template v7 plus the check-run review (v1.0.2); tests in
+# tests/merge_when_clean/test_merge_when_clean.py.
 #
 # The caller sets the triggers, the token permissions (contents/pull-requests write,
 # checks/statuses read) and the `status` success `if`. It must not set a concurrency group
@@ -103,7 +107,7 @@ jobs:
           }
 
           check_pr() {
-            local pr=$1 j sha title body summary author labels changed files paths rc runs total pending failed st bad fo fo_open cr reviewed gql decision more unresolved changes
+            local pr=$1 j sha title body summary author labels changed files paths rc raw runs total ci pending failed st bad fo fo_open cr crc reviewed gql decision more unresolved changes
             j=$(gh api "repos/$REPO/pulls/$pr") || { echo "#$pr: could not read the PR"; read_failed=1; return; }
             sha=$(jq -r .head.sha <<<"$j")
             title=$(jq -r '.title // ""' <<<"$j")
@@ -136,10 +140,12 @@ jobs:
             fi
             if [ "$(jq -r .mergeable_state <<<"$j")" = "dirty" ]; then echo "#$pr: merge conflicts"; return; fi
 
-            runs=$(gh api --paginate "repos/$REPO/commits/$sha/check-runs?per_page=100" --jq '.check_runs[]' \
-              | jq -s '[.[] | select(.name!="Merge when clean" and (.name | endswith(" / Merge when clean") | not))] | group_by(.name) | map(max_by(.started_at))') \
+            raw=$(gh api --paginate "repos/$REPO/commits/$sha/check-runs?per_page=100" --jq '.check_runs[]' | jq -s .) \
               || { echo "#$pr: could not read checks"; read_failed=1; return; }
+            runs=$(jq '[.[] | select(.name!="Merge when clean" and (.name | endswith(" / Merge when clean") | not))] | group_by(.name) | map(max_by(.started_at))' <<<"$raw")
             total=$(jq length <<<"$runs")
+            # CodeRabbit's check run is the review, not CI: alone it must not pass "a CI check ran".
+            ci=$(jq '[.[] | select(.name!="CodeRabbit")] | length' <<<"$runs")
             pending=$(jq '[.[] | select(.status!="completed")] | length' <<<"$runs")
             failed=$(jq '[.[] | select(.status=="completed" and ((.conclusion // "") | IN("success","neutral","skipped") | not))] | length' <<<"$runs")
 
@@ -149,9 +155,19 @@ jobs:
             bad=$(jq '[.[] | select(.context!="CodeRabbit" and .context!="review-failover") | select(.state!="success")] | length' <<<"$st")
             fo=$(jq -r '[.[] | select(.context=="review-failover")][0] | "\(.state // "none") \(.creator.login // "-")"' <<<"$st")
             cr=$(jq -r '[.[] | select(.context=="CodeRabbit")][0] | "\(.state // "none") \(.creator.login // "-") \(.description // "")"' <<<"$st")
+            # CodeRabbit now reports its review as a check run. Read it from the full list, and only
+            # from the CodeRabbit app (id 347564): a PR workflow can create a check run with any name
+            # through GITHUB_TOKEN, but only as the `github-actions` app. The latest such run must
+            # be `success` and say "Review completed"; `skipped` (path filters, bot author) and
+            # `neutral` runs are green checks, not reviews.
+            crc=$(jq -r '[.[] | select(.name=="CodeRabbit" and .app.id==347564 and .app.slug=="coderabbitai")] | max_by(.started_at)
+                | if . == null then "none"
+                  elif .status=="completed" and .conclusion=="success" and ((.output.summary // "") | startswith("Result: Success - Review completed")) then "reviewed"
+                  else "no" end' <<<"$raw")
             reviewed=no
             [ "$fo" = "success $OWNER" ] && reviewed=yes
             case "$cr" in "success coderabbitai[bot] "*"Review completed"*) reviewed=yes;; esac
+            [ "$crc" = reviewed ] && reviewed=yes
             # The owner's backup review failing or still running blocks, even after CodeRabbit passed.
             fo_open=no
             case "$fo" in "failure $OWNER"|"error $OWNER"|"pending $OWNER") fo_open=yes;; esac
@@ -169,7 +185,7 @@ jobs:
             read -r decision more unresolved changes <<<"$gql"
 
             echo "#$pr $sha: checks=$total pending=$pending failed=$failed, other statuses not green=$bad, reviewed=$reviewed, backup review=${fo%% *}, decision=$decision, changes requested=$changes, unresolved threads=$unresolved (more=$more)"
-            if [ "$total" = 0 ]; then echo "#$pr: no CI checks on this commit yet"; return; fi
+            if [ "$ci" = 0 ]; then echo "#$pr: no CI checks on this commit yet"; return; fi
             if [ "$pending" != 0 ] || [ "$failed" != 0 ] || [ "$bad" != 0 ] || [ "$reviewed" != yes ] || [ "$fo_open" = yes ] \
                || [ "$decision" = CHANGES_REQUESTED ] || [ "$changes" != 0 ] || [ "$more" != false ] || [ "$unresolved" != 0 ]; then
               echo "#$pr: not clean yet"; return

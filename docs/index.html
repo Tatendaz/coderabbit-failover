@@ -189,7 +189,7 @@
       </div>
       <div class="how-row">
         <h3>A reviewer on your Mac</h3>
-        <p><code>reviewer/local_reviewer.py</code> runs every 3 minutes under launchd and reviews up to 3 PRs at once, one per repo. It starts on a CodeRabbit rate-limit comment, or on a <code>/open-code-review</code> comment from an owner, member or collaborator. <code>budget failover</code> posts that comment, and does not use CodeRabbit budget.</p>
+        <p><code>reviewer/local_reviewer.py</code> runs every 3 minutes under launchd and reviews up to 3 PRs at once, one per repo. It starts on a CodeRabbit rate-limit comment, on a <code>/open-code-review</code> comment from an owner, member or collaborator, or when CodeRabbit's check run on the head ends <code>skipped</code> (bot PRs such as Dependabot, lockfile-only PRs). Each head commit gets one review. <code>budget failover</code> posts that comment, and does not use CodeRabbit budget.</p>
       </div>
       <div class="how-row">
         <h3>The backup review</h3>

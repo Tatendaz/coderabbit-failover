@@ -83,6 +83,9 @@ class Base(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
         self.triggers: dict[str, list] = {}
         mock.patch.object(lr, "find_triggers", lambda repo, since: self.triggers.get(repo, [])).start()
+        self.prs: list[dict] = []  # what the open-PR scan returns (see open_pr below)
+        mock.patch.object(lr, "open_prs", lambda app_id: self.prs).start()
+        mock.patch.object(lr, "coderabbit_app_id", lambda st: 1).start()
 
     def queue(self, *items):
         lr.save_state({"queue": [{"repo": r, "pr": n, "manual": True, "attempts": 0,
@@ -502,6 +505,213 @@ class Failures(Base):
         msg = self.notify.call_args[0][0]
         self.assertIn("3 PRs", msg)
         self.assertEqual(self.state()["queue"], [])
+
+
+HEAD = "a" * 40
+
+
+def cr_run(conclusion="SKIPPED", status="COMPLETED", started="2026-12-01T10:00:00Z", rid=1,
+           name="CodeRabbit"):
+    return {"databaseId": rid, "name": name, "status": status, "conclusion": conclusion,
+            "startedAt": started}
+
+
+def open_pr(repo="a", pr=1, head=HEAD, body="Bumps x from 1 to 2.", draft=False, fork=False,
+            runs=None, app="coderabbitai", commit=None):
+    """One search node, in the shape SKIP_QUERY returns."""
+    runs = [cr_run()] if runs is None else runs
+    return {"number": pr, "isDraft": draft, "isCrossRepository": fork, "body": body,
+            "headRefOid": head, "repository": {"name": repo},
+            "commits": {"nodes": [{"commit": {"oid": commit or head, "checkSuites": {"nodes": [
+                {"app": {"slug": app}, "checkRuns": {"nodes": runs}}]}}}]}}
+
+
+class SkipTrigger(Base):
+    """A `skipped` CodeRabbit check run starts one backup review of that head."""
+
+    def reviewed(self, *prs) -> list:
+        self.prs = list(prs)
+        rec = Recorder(delay=0)
+        lr.save_state({"queue": [], "last_poll_ok": lr.iso(lr.now())})
+        with mock.patch.object(lr, "review_pr", rec):
+            lr.main([])
+        return rec.calls
+
+    def test_skipped_coderabbit_check_starts_a_review(self):
+        logs = []
+        with mock.patch.object(lr, "log", logs.append):
+            calls = self.reviewed(open_pr("a", 7))
+        self.assertEqual(calls, [("a", 7, False)])
+        self.assertIn(f"queued a#7 (manual=False, CodeRabbit skipped head {HEAD[:7]})", logs)
+        self.assertEqual(self.state()["queue"], [])
+
+    def test_only_the_latest_run_counts(self):
+        old_skip = cr_run("SKIPPED", started="2026-12-01T10:00:00Z", rid=1)
+        self.assertEqual(self.reviewed(open_pr(runs=[
+            old_skip, cr_run("SUCCESS", started="2026-12-01T11:00:00Z", rid=2)])), [])
+        self.assertEqual(self.reviewed(open_pr(runs=[
+            old_skip, cr_run(None, status="IN_PROGRESS", started="2026-12-01T11:00:00Z", rid=2)])), [])
+        self.assertEqual(self.reviewed(open_pr(runs=[
+            cr_run("SUCCESS", started="2026-12-01T09:00:00Z", rid=2), old_skip])), [("a", 1, False)])
+
+    def test_other_conclusions_do_not_start_a_review(self):
+        for run in (cr_run("SUCCESS"), cr_run("NEUTRAL"), cr_run("FAILURE"),
+                    cr_run(None, status="IN_PROGRESS"), cr_run(None, status="QUEUED")):
+            self.assertEqual(self.reviewed(open_pr(runs=[run])), [], run)
+        self.assertEqual(self.reviewed(open_pr(runs=[])), [])
+
+    def test_ignore_marker_in_the_body_stops_the_trigger(self):
+        for body in ("Fix.\n\n@coderabbitai ignore", "@CodeRabbitAI  Ignore\n\nFix."):
+            self.assertEqual(self.reviewed(open_pr(body=body)), [], body)
+        # Other words to the bot are not the marker.
+        self.assertEqual(self.reviewed(open_pr(body="@coderabbitai review")), [("a", 1, False)])
+        self.assertEqual(self.reviewed(open_pr(body=None, head="b" * 40)), [("a", 1, False)])
+
+    def test_draft_pr_does_not_start_a_review(self):
+        self.assertEqual(self.reviewed(open_pr(draft=True)), [])
+
+    def test_fork_pr_does_not_start_a_review(self):
+        self.assertEqual(self.reviewed(open_pr(fork=True)), [])
+
+    def test_check_run_from_another_app_does_not_start_a_review(self):
+        # A workflow job can take the name "CodeRabbit". Only the coderabbitai app counts.
+        self.assertEqual(self.reviewed(open_pr(app="github-actions")), [])
+        self.assertEqual(self.reviewed(open_pr(runs=[cr_run(name="Docs gate")])), [])
+
+    def test_repo_that_is_not_active_does_not_start_a_review(self):
+        self.assertEqual(self.reviewed(open_pr(repo="archived-or-fork")), [])
+
+    def test_checks_of_another_commit_do_not_count(self):
+        self.assertEqual(self.reviewed(open_pr(commit="c" * 40)), [])
+
+    def test_one_review_per_head_and_a_new_head_gets_its_own(self):
+        rec = Recorder(delay=0)
+        lr.save_state({"queue": [], "last_poll_ok": lr.iso(lr.now())})
+        with mock.patch.object(lr, "review_pr", rec):
+            self.prs = [open_pr("a", 7)]
+            lr.main([])
+            lr.main([])  # the same skip is still on the head: no second review
+            self.assertEqual(rec.calls, [("a", 7, False)])
+            self.prs = [open_pr("a", 7, head="b" * 40)]  # Dependabot rebased the PR
+            lr.main([])
+        self.assertEqual(rec.calls, [("a", 7, False), ("a", 7, False)])
+        self.assertIn(f"a#7@skip:{HEAD}", self.state()["seen"])
+        self.assertIn(f"a#7@skip:{'b' * 40}", self.state()["seen"])
+
+    def test_rate_limit_notice_command_and_skip_on_one_head_make_one_review(self):
+        self.triggers["a"] = [{"repo": "a", "pr": 7, "manual": False, "key": "a#1@t"},
+                              {"repo": "a", "pr": 7, "manual": True, "key": "a#2@t"}]
+        calls = self.reviewed(open_pr("a", 7))
+        self.assertEqual(calls, [("a", 7, True)])
+        self.assertIn(f"a#7@skip:{HEAD}", self.state()["seen"])  # the skip was found, and merged
+
+    def test_skip_found_during_the_review_of_that_head_does_not_review_it_twice(self):
+        """The rate-limit review of a#7 is running when the skip shows up. The skip asks
+        for a second run. That run finds the verdict on the head and does not call Claude."""
+        status = {}
+        claude = mock.Mock(return_value={"findings": []})
+
+        def gh(*args, inp=None):
+            if args[:2] == ("pr", "view"):
+                return {"state": "OPEN", "isCrossRepository": False, "headRefOid": HEAD,
+                        "baseRefName": "main"}
+            if args[0] == "api" and args[-1].endswith(f"/commits/{HEAD}/statuses"):
+                return [dict(status)] if status else []
+            return None
+
+        def set_status(repo, sha, state, desc, pr):
+            status.update(context="review-failover", state=state, created_at=lr.iso(lr.now()))
+
+        def slow_claude(*a):
+            self.prs = [open_pr("a", 7)]
+            time.sleep(1.3)  # two polls pass (POLL_EVERY is patched to 0.5 below)
+            return claude(*a)
+        self.triggers["a"] = [{"repo": "a", "pr": 7, "manual": False, "key": "a#1@t"}]
+        lr.save_state({"queue": [], "last_poll_ok": lr.iso(lr.now())})
+        logs = []
+        with mock.patch.object(lr, "gh_json", gh), mock.patch.object(lr, "set_status", set_status), \
+                mock.patch.object(lr, "prepare_worktree", lambda *a: self.tmp), \
+                mock.patch.object(lr, "drop_worktree", lambda *a: None), \
+                mock.patch.object(lr, "run_claude", slow_claude), \
+                mock.patch.object(lr, "post_results", lambda *a: ("success", {"critical": 0, "high": 0})), \
+                mock.patch.object(lr, "POLL_EVERY", 0.5), mock.patch.object(lr, "log", logs.append):
+            lr.main([])
+        self.assertEqual(claude.call_count, 1)
+        self.assertIn("queued a#7 again (review running)", logs)
+        self.assertIn(f"skip a#7: head {HEAD[:7]} already has review-failover=success", logs)
+        self.assertEqual(self.state()["queue"], [])
+
+    def test_command_on_a_head_with_a_verdict_does_not_review_again(self):
+        """/open-code-review (say from dependabot-heal) after the skip review of the same
+        head. A verdict stands. `error` and a dead `pending` can still be retried by hand."""
+        state = {}
+
+        def gh(*args, inp=None):
+            if args[:2] == ("pr", "view"):
+                return {"state": "OPEN", "isCrossRepository": False, "headRefOid": HEAD,
+                        "baseRefName": "main"}
+            if args[0] == "api" and args[-1].endswith(f"/commits/{HEAD}/statuses"):
+                return [{"context": "ci", "state": "failure", "created_at": lr.iso(lr.now())},
+                        dict(state)]
+            return None
+        prep = mock.Mock(side_effect=RuntimeError("review started"))
+        with mock.patch.object(lr, "gh_json", gh), mock.patch.object(lr, "prepare_worktree", prep):
+            for verdict in ("success", "failure"):
+                state.update(context="review-failover", state=verdict, created_at=lr.iso(lr.now()))
+                self.assertEqual(lr.review_pr("a", 7, True, False), "skip", verdict)
+                self.assertEqual(lr.review_pr("a", 7, False, False), "skip", verdict)
+            prep.assert_not_called()
+            for retryable in ("error", "pending"):
+                state.update(state=retryable, created_at=lr.iso(lr.now()))
+                with self.assertRaisesRegex(RuntimeError, "review started"):
+                    lr.review_pr("a", 7, True, False)
+                self.assertEqual(lr.review_pr("a", 7, False, False), "skip", retryable)
+            self.assertEqual(prep.call_count, 2)
+            state.update(state="pending", created_at=lr.iso(lr.now() - lr.PENDING_STALE - timedelta(minutes=1)))
+            with self.assertRaisesRegex(RuntimeError, "review started"):
+                lr.review_pr("a", 7, False, False)  # a dead review: the skip trigger takes over
+
+    def test_failed_skip_scan_does_not_stop_the_comment_triggers(self):
+        self.triggers["a"] = [{"repo": "a", "pr": 7, "manual": True, "key": "a#2@t"}]
+        rec = Recorder(delay=0)
+        logs = []
+        lr.save_state({"queue": [], "last_poll_ok": "2026-01-01T00:00:00Z"})
+        with mock.patch.object(lr, "review_pr", rec), mock.patch.object(lr, "log", logs.append), \
+                mock.patch.object(lr, "open_prs", side_effect=RuntimeError("gh api graphql: 502")):
+            lr.main([])
+        self.assertEqual(rec.calls, [("a", 7, True)])
+        self.assertNotEqual(self.state()["last_poll_ok"], "2026-01-01T00:00:00Z")
+        self.assertTrue(any(m.startswith("skip scan failed") for m in logs), logs)
+
+
+class OpenPrScan(Base):
+    def test_open_prs_reads_every_page_and_asks_for_the_coderabbit_app_only(self):
+        mock.patch.stopall()  # the real open_prs and coderabbit_app_id
+        pages = [{"data": {"search": {"pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+                                      "nodes": [open_pr("a", 1), {}]}}},
+                 {"data": {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None},
+                                      "nodes": [open_pr("b", 2)]}}}]
+        calls = []
+
+        def gh(*args, inp=None):
+            calls.append(args)
+            if args[:2] == ("api", "apps/coderabbitai"):
+                return {"id": 347564, "slug": "coderabbitai"}
+            return pages[sum(1 for c in calls if c[:2] == ("api", "graphql")) - 1]
+        st = {}
+        with mock.patch.object(lr, "gh_json", gh), mock.patch.object(lr, "OWNER", "o"):
+            prs = lr.open_prs(lr.coderabbit_app_id(st))
+            self.assertEqual(lr.coderabbit_app_id(st), 347564)  # from state: no second lookup
+        self.assertEqual([(p["repository"]["name"], p["number"]) for p in prs], [("a", 1), ("b", 2)])
+        self.assertEqual(sum(1 for c in calls if c[:2] == ("api", "apps/coderabbitai")), 1)
+        first, second = [c for c in calls if c[:2] == ("api", "graphql")]
+        self.assertIn("q=is:pr is:open user:o", first)
+        self.assertIn("app=347564", first)
+        self.assertNotIn("after=c1", first)
+        self.assertIn("after=c1", second)
+        self.assertIn('filterBy: {appId: $app}', lr.SKIP_QUERY)
+        self.assertIn('filterBy: {checkName: "CodeRabbit"}', lr.SKIP_QUERY)
+        self.assertEqual([t["key"] for t in lr.skip_triggers(prs, {"a"})], [f"a#1@skip:{HEAD}"])
 
 
 class Sandbox(Base):

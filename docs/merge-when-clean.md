@@ -323,11 +323,18 @@ Each fix is one merge and one tag move. Every caller picks it up on its next run
    update this protected ref.` That line means the bypass worked. A push that ends with
    `! [remote rejected]` did not move the tag: the login is not an admin of this repo.
 
-3. Check that both tags point to the merge commit:
+3. Check that both tags point to the merge commit. Run this in the shell of step 2: it uses
+   `$new` and `$sha`, and stops when one is not set.
 
    ```bash
-   git ls-remote --tags origin 'merge-when-clean-v1*' | grep -F -e 'merge-when-clean-v1^{}' -e "$new^{}"
+   : "${new:?}" "${sha:?}"
+   git ls-remote --tags origin 'merge-when-clean-v1*' |
+     grep -F -e "refs/tags/merge-when-clean-v1^{}" -e "refs/tags/$new^{}" |
+     awk -v s="$sha" '{print} $1!=s{bad=1} END{exit (NR==2 && !bad) ? 0 : 1}' &&
+     echo "both tags point to $sha"
    ```
+
+   No last line means a tag is missing or points to another commit.
 
 4. Check one repo: `gh workflow run merge-when-clean.yml -R Tatendaz/<repo>`, then read the
    run log.

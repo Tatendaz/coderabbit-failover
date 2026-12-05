@@ -5,6 +5,36 @@ commit: CI green, a real review on that commit, and no open thread. Its header l
 merges and what it skips. An optional `.github/merge-hold-paths` in the calling repo (one regex
 per line) holds more paths for the owner.
 
+## What counts as a review
+
+One of these, on the PR's head commit:
+
+- CodeRabbit's check run. It must be named `CodeRabbit`, come from the CodeRabbit app (slug
+  `coderabbitai`, app id 347564), be `completed` with conclusion `success`, and have a summary
+  that starts `Result: Success - Review completed`. The job reads the latest such run.
+- CodeRabbit's older commit status: context `CodeRabbit`, state `success`, creator
+  `coderabbitai[bot]`, description containing `Review completed`.
+- The owner's backup review: commit status `review-failover` = `success`, posted by the owner.
+
+These are not a review:
+
+- A CodeRabbit check run that ended `skipped` or `neutral`. CodeRabbit skips lockfile-only PRs
+  ("Path filters excluded 1 file from this review") and bot authors ("Review skipped: bot user
+  not eligible for review"). Such a run is a green check, so CI stays green, but the PR waits
+  for the backup review.
+- A `success` run whose summary does not start with the "Review completed" result line.
+- A check run named `CodeRabbit` from another app. A PR workflow can create a check run with
+  any name through `GITHUB_TOKEN`. That run belongs to the `github-actions` app, so the job
+  reads it as a CI check and never as a review. It blocks the merge when it is not green.
+
+The job keeps the latest check run per name and app. A green run from one app cannot hide a red
+or running one with the same name from another app.
+
+CodeRabbit's check run is also not CI. A commit with that run and nothing else gets
+"no CI checks on this commit yet".
+
+The app id comes from `gh api apps/coderabbitai --jq .id`. GitHub never reuses an app id.
+
 ## Call it from a repo
 
 `.github/workflows/merge-when-clean.yml`:
@@ -53,7 +83,7 @@ rules:
 
 Other paths in this repo, and every other `uses:`, still fall under zizmor's implicit
 `"*": hash-pin`. From v1.0.1 the shared job never merges a PR that touches the zizmor
-config; the owner merges those.
+config; the owner merges those. From v1.0.2 it counts CodeRabbit's check-run review.
 
 The tag is a moving ref with write permissions in every caller. Anyone who can move it changes
 what runs in all of them. Only the owner can push to this repo. A tag ruleset that blocks
@@ -70,9 +100,9 @@ Each fix is one merge and one tag move. Every caller picks it up on its next run
    ```bash
    git fetch origin && git switch main && git pull --ff-only
    sha=$(git rev-parse HEAD)          # the merge commit of the fix
-   git tag merge-when-clean-v1.0.1 "$sha"
-   git tag -f merge-when-clean-v1 "$sha"
-   git push origin merge-when-clean-v1.0.1
+   git tag -a merge-when-clean-v1.0.2 -m "merge-when-clean v1.0.2: <what changed>" "$sha"
+   git tag -f -a merge-when-clean-v1 -m "merge-when-clean v1 (moving major tag)" "$sha"
+   git push origin merge-when-clean-v1.0.2
    git push --force origin merge-when-clean-v1
    ```
 

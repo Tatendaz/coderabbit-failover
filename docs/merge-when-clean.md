@@ -158,8 +158,8 @@ file. The entry with a line number hid only the one line. When the line moves, z
 until the number is right.
 
 The tag is a moving ref with write permissions in every caller. Anyone who can move it changes
-what runs in all of them. Only the owner can push to this repo. A tag ruleset that blocks
-updates and deletes of `merge-when-clean-v*` for everyone but the owner would make that explicit.
+what runs in all of them. Only the owner can push to this repo, and a tag ruleset lets only a
+repository admin move or delete the tag ("The tag ruleset").
 
 ## Run CI and deploys after a merge
 
@@ -234,28 +234,127 @@ gh api -X POST repos/Tatendaz/<repo>/dispatches -f event_type=merge-when-clean
 Anyone who can push to the repo can send this event. It starts the default branch's own copy
 of each workflow on the default branch's own code, the same as a push to that branch does.
 
+## The tag ruleset
+
+A ruleset on this repo holds the tags. Its name is `merge-when-clean tags`, its id is 28821428,
+and it is active since 2026-12-05.
+
+| Field | Value |
+|---|---|
+| Target | tags that match `refs/tags/merge-when-clean-v*` |
+| Rules | `deletion` (no delete), `update` (no move), `non_fast_forward` (no force push) |
+| Bypass | the repository admin role, always |
+
+| Who | Create a new tag | Move or delete a tag |
+|---|---|---|
+| The owner's login (admin) | yes | yes, through the bypass |
+| A workflow's `GITHUB_TOKEN` with `contents: write` | yes | no |
+| A deploy key with write access, or a collaborator with write access below admin | yes | no |
+| A read-only deploy key, token or collaborator | no | no |
+
+Callers pin `merge-when-clean-v1`. A new tag with another name changes nothing for them; only
+a move of that tag does, and that now needs an admin.
+
+Tested on 2026-12-05 with a probe tag, `merge-when-clean-v0.0.0-probe`:
+
+- The owner's login moved it twice with `git push --force`, once backwards, and then deleted
+  it. GitHub printed `Bypassed rule violations for refs/tags/merge-when-clean-v0.0.0-probe:`
+  with `- Cannot update this protected ref.` for the move and `- Cannot delete this tag` for
+  the delete.
+- A workflow job with `contents: write` could not
+  (run [47543602684](https://github.com/Tatendaz/coderabbit-failover/actions/runs/47543602684)).
+  The update failed with `Repository rule violations found: Cannot update this protected ref.
+  (HTTP 422)` and the delete with `Cannot delete this tag (HTTP 422)`. The same token created
+  and deleted a tag outside the pattern, so it did hold write access.
+- The real tags were not touched. `git ls-remote --tags origin 'merge-when-clean*'` gave the
+  same 10 lines before and after.
+- A deploy key and a collaborator below admin were not tested. The repo has neither. The rule
+  covers them because the bypass list holds the admin role and nothing else.
+
+Read the ruleset. The command finds it by name, because a ruleset that is made again gets a
+new id:
+
+```bash
+id=$(gh api repos/Tatendaz/coderabbit-failover/rulesets --jq '.[] | select(.name=="merge-when-clean tags") | .id')
+gh api "repos/Tatendaz/coderabbit-failover/rulesets/$id" \
+  --jq '{id, name, enforcement, include: .conditions.ref_name.include, rules: [.rules[].type], bypass_actors}'
+```
+
+Make it again if it is gone (`actor_id` 5 is the admin role). Then change the id in this file:
+
+```bash
+gh api -X POST repos/Tatendaz/coderabbit-failover/rulesets --input - <<'JSON'
+{
+  "name": "merge-when-clean tags",
+  "target": "tag",
+  "enforcement": "active",
+  "bypass_actors": [{ "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always" }],
+  "conditions": { "ref_name": { "include": ["refs/tags/merge-when-clean-v*"], "exclude": [] } },
+  "rules": [{ "type": "deletion" }, { "type": "non_fast_forward" }, { "type": "update" }]
+}
+JSON
+```
+
+The ruleset covers tags only. A branch with the name `merge-when-clean-v1` is not covered.
+zizmor's online `ref-confusion` audit flags a `uses:` ref that is both a tag and a branch.
+
 ## Release a fix
 
 Each fix is one merge and one tag move. Every caller picks it up on its next run.
 
 1. Change the workflow and its tests in one PR. CI must be green and the PR reviewed. The
    job never merges a PR that touches this file, so the owner merges it.
-2. Tag the merge commit with the next version, then move the major tag to it:
+2. Tag the merge commit with the next version, then move the major tag to it. Do this with
+   the owner's login. The tag ruleset refuses the move from any other actor.
 
    ```bash
-   git fetch origin && git switch main && git pull --ff-only
-   sha=$(git rev-parse HEAD)          # the merge commit of the fix
-   git tag -a merge-when-clean-v1.1.0 -m "merge-when-clean v1.1.0: <what changed>" "$sha"
-   git tag -f -a merge-when-clean-v1 -m "merge-when-clean v1 (moving major tag)" "$sha"
-   git push origin merge-when-clean-v1.1.0
-   git push --force origin merge-when-clean-v1
+   gh auth status                     # must be the owner's login
+   new=merge-when-clean-v1.2.0        # the next version; change it
+   git fetch origin --tags --force && git switch main && git pull --ff-only &&
+     sha=$(git rev-parse HEAD) &&
+     git tag -a "$new" -m "$new: <what changed>" "$sha" &&
+     git tag -f -a merge-when-clean-v1 -m "merge-when-clean v1 (moving major tag)" "$sha" &&
+     git push origin "$new" &&
+     git push --force origin merge-when-clean-v1
    ```
 
-3. Check one repo: `gh workflow run merge-when-clean.yml -R Tatendaz/<repo>`, then read the
+   `sha` is the merge commit of the fix. The commands are one chain: when a step fails, the
+   steps after it do not run, so a stale local tag is never pushed. The last push prints `Bypassed rule violations for refs/tags/merge-when-clean-v1: - Cannot
+   update this protected ref.` That line means the bypass worked. A push that ends with
+   `! [remote rejected]` did not move the tag: the login is not an admin of this repo.
+
+3. Check that both tags point to the merge commit. Run this in the shell of step 2: it uses
+   `$new` and `$sha`, and stops when one is not set.
+
+   ```bash
+   : "${new:?}" "${sha:?}"
+   git ls-remote --tags origin 'merge-when-clean-v1*' |
+     grep -F -e "refs/tags/merge-when-clean-v1^{}" -e "refs/tags/$new^{}" |
+     awk -v s="$sha" '{print} $1!=s{bad=1} END{exit (NR==2 && !bad) ? 0 : 1}' &&
+     echo "both tags point to $sha"
+   ```
+
+   No last line means a tag is missing or points to another commit.
+
+4. Check one repo: `gh workflow run merge-when-clean.yml -R Tatendaz/<repo>`, then read the
    run log.
 
-To roll back, move `merge-when-clean-v1` back to the previous `merge-when-clean-v1.x.y` commit
-and push it with `--force`.
+A version tag (`merge-when-clean-v1.x.y`) never moves. A wrong one stays, and the fix gets
+the next number.
+
+To roll back, move `merge-when-clean-v1` back to the commit of the version before the bad one
+and push it with `--force`, again with the owner's login. `v1.1.0` below is an example: put in
+the version that was live before the release you undo.
+
+```bash
+prev=merge-when-clean-v1.1.0       # example; the version before the bad one
+git fetch origin --tags --force &&
+  git tag -f -a merge-when-clean-v1 -m "merge-when-clean v1 (moving major tag)" "$prev^{commit}" &&
+  git push --force origin merge-when-clean-v1
+```
+
+The fetch brings the version tag into the checkout, and the push runs only when the local tag
+moved.
 
 A change that callers must act on (a new required input, other permissions, other triggers)
 gets a new major tag, `merge-when-clean-v2`. Callers move to it in their own PRs.

@@ -13,6 +13,7 @@ two dispatch tries costs no time.
 import json
 import re
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -66,6 +67,7 @@ def make_pr(number, **kw):
         "changed_files": None,  # None = len(files)
         "checks": [check("CI")],
         "statuses": [status("CodeRabbit", "success", "coderabbitai[bot]", "Review completed")],
+        "commits": [],  # commit messages, oldest first
         "decision": None,
         "opinions": [],
         "threads": [],
@@ -124,8 +126,22 @@ def dependabot_pr(number, title, body, **kw):
                    title=title, body=body, **kw)
 
 
-def routes_for(prs, hold=None, overrides=None):
-    """hold: None = file missing (404), a string = its content, a dict = a raw route."""
+WATCH_FILE = f"repos/{REPO}/contents/.github/dependabot-watch"
+
+
+def dep_commit(*names):
+    """A Dependabot commit message. It names each package in its `updated-dependencies:` block,
+    and puts a name that starts with `@` in double quotes, as Dependabot's YAML does."""
+    lines = ["Bump some packages", "", "---", "updated-dependencies:"]
+    for n in names:
+        shown = f'"{n}"' if n.startswith("@") else n
+        lines += [f"- dependency-name: {shown}", "  dependency-version: 1.2.4",
+                  "  dependency-type: direct:production", "  update-type: version-update:semver-patch"]
+    return "\n".join(lines + ["...", "", "Signed-off-by: dependabot[bot] <support@github.com>"])
+
+
+def routes_for(prs, hold=None, overrides=None, watch=None):
+    """hold, watch: None = file missing (404), a string = its content, a dict = a raw route."""
     r = {f"repos/{REPO}": {"json": {"default_branch": "main"}}}
     r[DISPATCHES] = {"raw": ""}  # GitHub answers 204 with no body
     r[f"repos/{REPO}/pulls"] = {"pages": [[{
@@ -141,6 +157,12 @@ def routes_for(prs, hold=None, overrides=None):
         r[f"repos/{REPO}/contents/.github/merge-hold-paths"] = hold
     else:
         r[f"repos/{REPO}/contents/.github/merge-hold-paths"] = {"raw": hold}
+    if watch is None:
+        r[WATCH_FILE] = {"error": "gh: Not Found (HTTP 404)"}
+    elif isinstance(watch, dict):
+        r[WATCH_FILE] = watch
+    else:
+        r[WATCH_FILE] = {"raw": watch}
     for p in prs:
         n, sha = p["number"], p["sha"]
         changed = len(p["files"]) if p["changed_files"] is None else p["changed_files"]
@@ -155,6 +177,10 @@ def routes_for(prs, hold=None, overrides=None):
         r[f"repos/{REPO}/commits/{sha}/check-runs"] = {"pages": [
             {"total_count": len(p["checks"]), "check_runs": page} for page in pages]}
         r[f"repos/{REPO}/commits/{sha}/statuses"] = {"pages": [p["statuses"]]}
+        # Two commits per page, so a read without --paginate misses some.
+        r[f"repos/{REPO}/pulls/{n}/commits"] = {"pages": [
+            [{"commit": {"message": m}} for m in p["commits"][i:i + 2]]
+            for i in range(0, len(p["commits"]), 2)] or [[]]}
         r[f"merge:{n}"] = {}
         # What the script reads once the PR is merged: the merge commit, for the dispatch payload.
         r[f"after-merge:repos/{REPO}/pulls/{n}"] = {"json": {
@@ -177,6 +203,9 @@ class Result:
         self.dispatch_calls = [c for c in calls if c[:1] == ["api"] and DISPATCHES in c]
         self.dispatches = [json.loads(c[c.index("<<<") + 1]) for c in self.dispatch_calls]
         self.sleeps = [c[1] for c in calls if c[:1] == ["sleep"]]
+        # Every read of a PR's commit list: `gh api --paginate repos/<repo>/pulls/<n>/commits...`.
+        self.commit_reads = [c for c in calls if c[:1] == ["api"]
+                             and any("/pulls/" in a and "/commits" in a for a in c)]
         # "merge 5", "dispatch 5", ... in the order the script made the calls.
         self.order = [f"merge {c[2]}" if c[:2] == ["pr", "merge"]
                       else f"dispatch {json.loads(c[c.index('<<<') + 1])['client_payload']['pr']}"
@@ -201,13 +230,28 @@ class Runner:
         sleep.chmod(0o755)
         self.bindir = bindir
 
-    def __call__(self, prs, hold=None, overrides=None):
+    def __call__(self, prs, hold=None, overrides=None, watch=None, jq_fails_on=None):
+        """jq_fails_on: a package name. The watch check that reads it gets a jq that prints nothing
+        and exits 5, as a crashed jq does. Every other jq call runs the real jq."""
         routes = self.tmp / "routes.json"
         log = self.tmp / "calls.log"
-        routes.write_text(json.dumps(routes_for(prs, hold, overrides)))
+        if jq_fails_on:
+            jq = self.bindir / "jq"
+            jq.write_text(f"""#!/bin/sh
+case " $* " in *" pats "*)
+  in=$(cat)
+  case "$in" in *"$FAKE_JQ_FAIL"*) exit 5;; esac
+  printf '%s\\n' "$in" | "{shutil.which("jq")}" "$@"
+  exit $?;;
+esac
+exec "{shutil.which("jq")}" "$@"
+""")
+            jq.chmod(0o755)
+        routes.write_text(json.dumps(routes_for(prs, hold, overrides, watch)))
         log.write_text("")
         env = dict(os.environ, PATH=f"{self.bindir}:{os.environ['PATH']}", REPO=REPO, OWNER=OWNER,
-                   GH_TOKEN="fake", FAKE_GH_ROUTES=str(routes), FAKE_GH_LOG=str(log))
+                   GH_TOKEN="fake", FAKE_GH_ROUTES=str(routes), FAKE_GH_LOG=str(log),
+                   FAKE_JQ_FAIL=jq_fails_on or "")
         bash = os.environ.get("MWC_BASH", "bash")
         p = subprocess.run([bash, "--noprofile", "--norc", "-e", "-o", "pipefail", str(self.script)],
                            env=env, capture_output=True, text=True, timeout=60)
@@ -880,6 +924,271 @@ def failed_dispatch_and_failed_read_are_both_reported(run):
     assert "some PRs could not be read" in r.out, r
 
 
+# The watch list for Dependabot PRs (v1.2.0)
+#
+# `.github/dependabot-watch` on the default branch: one regex per line, matched against each
+# package name that Dependabot writes in the PR. A match leaves the PR to a person.
+
+WATCH = "# Sign-in and the web server.\n^next$\n^jose$\n# File storage.\n^@aws-sdk/\n"
+UPDATES_REACT = "Updates `react` from 19.3.0 to 19.3.1\n"
+
+
+def bump(number, name, **kw):
+    """A Dependabot patch update of one package, named in the title, the body and the commit."""
+    kw.setdefault("commits", [dep_commit(name)])
+    return dependabot_pr(number, f"Bump {name} from 1.2.3 to 1.2.4",
+                         f"Bumps [{name}](https://x) from 1.2.3 to 1.2.4.", **kw)
+
+
+def group(number, body, commits):
+    """A Dependabot group update. Its title names no package."""
+    return dependabot_pr(number, GROUP_TITLE, body, commits=commits)
+
+
+@case('if [ "$hits" != "ok:" ]; then', 'if false; then')
+def watched_dependabot_group_skipped(run):
+    # The shape of a real group PR: a table, one "Updates" line per package, and the commit's list.
+    names = ["react", "jose", "vitest", "next"]
+    body = ("Bumps the npm-minor group with 4 updates in the / directory:\n\n"
+            "| Package | From | To |\n| --- | --- | --- |\n"
+            + "".join(f"| [{n}](https://x/{n}) | `1.2.3` | `1.2.4` |\n" for n in names) + "\n\n"
+            + "".join(f"Updates `{n}` from 1.2.3 to 1.2.4\n<details>\n<summary>Release notes</summary>\n</details>\n\n"
+                      for n in names))
+    r = run([group(5, body, [dep_commit(*names)])], watch=WATCH)
+    assert_not_merged(r, says="#5: skip (Dependabot update of a watched package: jose, next; a person merges these)")
+    assert "watch list: ^next$ ^jose$ ^@aws-sdk/" in r.out, r
+
+
+@case('$n | test($re)', 'false')
+def watched_single_update_skipped(run):
+    r = run([bump(5, "next")], watch=WATCH)
+    assert_not_merged(r, says="watched package: next;")
+
+
+@case('$n | test($re)', 'true')
+def unwatched_dependabot_pr_merges_with_a_watch_list(run):
+    r = run([bump(5, "left-pad")], watch=WATCH)
+    assert r.rc == 0, r
+    assert r.merged == [5], r
+
+
+@case('$n | test($re)', '$n | test($re | ltrimstr("^") | rtrimstr("$"))')
+def watch_line_is_a_regex_not_a_substring(run):
+    # `^next$` holds `next` only. It must not hold a package that has "next" in its name.
+    r = run([bump(3, "eslint-config-next"), bump(4, "next-themes")], watch=WATCH)
+    assert r.merged == [3, 4], r
+
+
+# Where the names come from. In each case the watched name is in one source only, and another
+# source names an unwatched package, so a lost source reads as "nothing watched" and merges.
+
+@case("dependency-name:[[:space:]]*//p'", "no-such-key:[[:space:]]*//p'")
+def watched_name_in_the_commit_message_only(run):
+    r = run([group(5, UPDATES_REACT, [dep_commit("react", "next")])], watch=WATCH)
+    assert_not_merged(r, says="watched package: next;")
+
+
+@case('tr -d "\\"\'" | ', '')
+def quoted_scoped_name_in_the_commit_message(run):
+    r = run([group(5, UPDATES_REACT, [dep_commit("react", "@aws-sdk/client-s3")])], watch=WATCH)
+    assert_not_merged(r, says="watched package: @aws-sdk/client-s3;")
+
+
+@case("sed -nE 's/^Updates `", "sed -nE 's/^Never `")
+def watched_name_in_an_updates_line_only(run):
+    r = run([group(5, UPDATES_REACT + "Updates `next` from 16.4.5 to 16.4.6\n", [dep_commit("react")])],
+            watch=WATCH)
+    assert_not_merged(r, says="watched package: next;")
+
+
+@case("sed -nE 's/^\\|[[:space:]]*\\[", "sed -nE 's/^!!\\|[[:space:]]*\\[")
+def watched_name_in_a_table_row_only(run):
+    body = ("| Package | From | To |\n| --- | --- | --- |\n"
+            "| [react](https://x) | `19.3.0` | `19.3.1` |\n| [jose](https://x) | `6.2.12` | `6.2.18` |\n\n"
+            + UPDATES_REACT)
+    r = run([group(5, body, [dep_commit("react")])], watch=WATCH)
+    assert_not_merged(r, says="watched package: jose;")
+
+
+@case("grep -oE '\\[[^]]+\\]\\('", "grep -oE '\\[[^]]+\\]\\(' | head -n 1")
+def watched_name_as_the_second_link_on_a_bumps_line(run):
+    body = ("Bumps [react](https://x) and [next](https://x). These dependencies needed to be updated together.\n\n"
+            + UPDATES_REACT)
+    r = run([group(5, body, [dep_commit("react")])], watch=WATCH)
+    assert_not_merged(r, says="watched package: next;")
+
+
+@case("grep -E '[Bb]ump ' <<<\"$1\"", "grep -E 'no-such-word ' <<<\"$1\"")
+def watched_name_in_the_title_only(run):
+    r = run([dependabot_pr(5, "chore(deps): bump next from 16.4.5 to 16.4.6 in /web", "",
+                           commits=[dep_commit("react")])], watch=WATCH)
+    assert_not_merged(r, says="watched package: next;")
+
+
+@case('gsub(/,? and |, /, "\\n")', 'gsub(/, /, "\\n")')
+def watched_name_as_the_second_package_in_the_title(run):
+    r = run([dependabot_pr(5, "build(deps): bump react and next", UPDATES_REACT,
+                           commits=[dep_commit("react")])], watch=WATCH)
+    assert_not_merged(r, says="watched package: next;")
+
+
+@case('gh api --paginate "repos/$REPO/pulls/$pr/commits', 'gh api "repos/$REPO/pulls/$pr/commits')
+def watched_name_in_a_commit_on_the_second_page(run):
+    commits = [dep_commit("react"), dep_commit("left-pad"), dep_commit("jose")]
+    r = run([group(5, UPDATES_REACT, commits)], watch=WATCH)
+    assert_not_merged(r, says="watched package: jose;")
+
+
+@case('if [ -z "$names" ]; then echo', 'if false; then echo')
+def dependabot_pr_with_no_readable_name_skipped(run):
+    # Fail closed: the check saw no name, so it cannot say that nothing is watched.
+    r = run([dependabot_pr(5, "chore(deps): bump the lot from 1.0.0 to 1.0.1", "", commits=["Bump the lot"])],
+            watch=WATCH)
+    assert_not_merged(r, says="#5: skip (could not read which packages Dependabot updates")
+
+
+@case('echo "#$pr: could not read the commits"; read_failed=1; return;', 'echo "#$pr: could not read the commits";')
+def commit_list_read_failure_exits_1(run):
+    # The watched name is in the commit only. Without the commits the title names `react` alone.
+    prs = [dependabot_pr(3, "Bump react from 19.3.0 to 19.3.1", "", commits=[dep_commit("react", "next")]),
+           make_pr(7)]
+    r = run(prs, watch=WATCH, overrides={f"repos/{REPO}/pulls/3/commits": {"error": "gh: Server Error (HTTP 502)"}})
+    assert r.rc == 1, r
+    assert r.merged == [7], r
+    assert "#3: could not read the commits" in r.out, r
+
+
+# Which PRs and which file
+
+@case('if [ "$author" = "dependabot[bot]" ] && [ -n "$watch" ]; then', 'if [ -n "$watch" ]; then')
+def watch_list_does_not_hold_owner_prs(run):
+    r = run([make_pr(5, title="security: bump next from 16.4.5 to 16.4.6")], watch=WATCH)
+    assert r.merged == [5], r
+    assert r.commit_reads == [], r
+
+
+@case('if [ "$author" = "dependabot[bot]" ] && [ -n "$watch" ]; then', 'if [ "$author" = "dependabot[bot]" ]; then')
+def no_commit_read_without_a_watch_list(run):
+    r = run([bump(5, "next")])
+    assert r.merged == [5], r
+    assert r.commit_reads == [], r
+
+
+@case('"$err"; then\n  watch=""\n', '"$err"; then\n  watch=""; watch_ok=no\n')
+def missing_watch_list_holds_nothing(run):
+    r = run([bump(5, "next")])
+    assert r.rc == 0, r
+    assert r.merged == [5], r
+
+
+@case('.github/dependabot-watch?ref=$base"', '.github/dependabot-watch"')
+def watch_list_is_read_from_the_default_branch(run):
+    r = run([bump(5, "next")], watch=WATCH)
+    reads = [c for c in r.calls if c[:1] == ["api"] and ".github/dependabot-watch" in c[1]]
+    assert [c[1] for c in reads] == [f"repos/{REPO}/contents/.github/dependabot-watch?ref=main"], r
+
+
+@case("| grep -vE '^(#|$)' || true)", ")")
+def watch_comments_and_blank_lines_ignored(run):
+    # As regexes, a blank line matches every name.
+    r = run([bump(5, "left-pad")], watch="# ^left-pad$\n\n^next$\n")
+    assert r.merged == [5], r
+    assert "watch list: ^next$ \n" in r.out, r
+
+
+@case("sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' <<<\"$watch\"", 'cat <<<"$watch"')
+def watch_lines_are_trimmed(run):
+    # dependabot-heal strips each line, so a space or a CR at the end must not unwatch a package.
+    for text in ["  ^next$  \n", "^next$\r\n^jose$\r\n", "\t# note\n\t^next$\n"]:
+        r = run([bump(5, "next")], watch=text)
+        assert_not_merged(r, says="watched package: next;")
+
+
+@case('|^\\.github/dependabot-watch$', '')
+def watch_list_file_skipped(run):
+    # The list is a control. A PR must not take a package off it and then merge by itself.
+    for files in [[[".github/dependabot-watch", ""]], [["notes/old-watch.txt", ".github/dependabot-watch"]]]:
+        r = run([make_pr(5, files=files)], watch=WATCH)
+        assert_not_merged(r, says="#5: skip (touches files the owner merges")
+
+
+# A watch list that cannot be used: merge no Dependabot PR, and end red
+
+WATCH_DOWN = {"error": "gh: Server Error (HTTP 500)"}
+
+
+@case('watch=""; watch_ok=no', 'watch=""')
+def unreadable_watch_list_merges_no_dependabot_pr(run):
+    r = run([bump(3, "left-pad"), bump(4, "react")], watch=WATCH_DOWN)
+    assert_not_merged(r, rc=1, says="could not read .github/dependabot-watch: gh: Server Error (HTTP 500); merging no Dependabot PR")
+    assert "#3: skip (Dependabot PR, and the watch list could not be used)" in r.out, r
+    assert "#4: skip (Dependabot PR, and the watch list could not be used)" in r.out, r
+
+
+@case('if [ "$author" = "dependabot[bot]" ] && [ "$watch_ok" != yes ]; then', 'if [ "$watch_ok" != yes ]; then')
+def unreadable_watch_list_does_not_stop_owner_prs(run):
+    r = run([bump(3, "left-pad"), make_pr(7)], watch=WATCH_DOWN)
+    assert r.merged == [7], r
+
+
+@case('[ "$watch_ok" = yes ] || exit 1', 'true')
+def unreadable_watch_list_turns_the_run_red(run):
+    # Also with no Dependabot PR open: a list that cannot be read protects nothing.
+    r = run([make_pr(7)], watch=WATCH_DOWN)
+    assert r.rc == 1, r
+    assert r.merged == [7], r
+
+
+@case('if [ "$watch_ok" != yes ]; then echo "the watch list', 'if false; then echo "the watch list')
+def unreadable_watch_list_is_reported_at_the_end(run):
+    r = run([make_pr(7)], watch=WATCH_DOWN)
+    assert r.out.rstrip().endswith("the watch list could not be used (see above); no Dependabot PR was merged"), r
+
+
+BAD_WATCH = "^next$\n^docs/(\n"
+
+
+@case('merging no Dependabot PR"; watch_ok=no; }', 'merging no Dependabot PR"; }')
+def bad_watch_regex_merges_no_dependabot_pr(run):
+    # jq fails on the bad line. That must not read as "no match".
+    r = run([bump(3, "left-pad"), make_pr(7)], watch=BAD_WATCH)
+    assert r.rc == 1, r
+    assert r.merged == [7], r
+    assert "bad regex in .github/dependabot-watch: jq: error" in r.out, r
+    assert "#3: skip (Dependabot PR, and the watch list could not be used)" in r.out, r
+
+
+@case('watch_hits <<<"probe" >/dev/null 2>"$err" \\\n', 'true \\\n')
+def bad_watch_regex_is_found_with_no_dependabot_pr_open(run):
+    # A broken list must not wait for the next Dependabot PR to be seen.
+    r = run([make_pr(7)], watch=BAD_WATCH)
+    assert r.rc == 1, r
+    assert r.merged == [7], r
+    assert "bad regex in .github/dependabot-watch" in r.out, r
+
+
+@case('[$p[] | . as $re | $n | test($re)] | any', 'any($p[]; . as $re | $n | test($re))')
+def bad_watch_regex_after_a_line_that_matches_is_found(run):
+    # The first line matches every name. The bad line after it must still be tried.
+    r = run([make_pr(7)], watch=".\n^docs/(\n")
+    assert r.rc == 1, r
+    assert "bad regex in .github/dependabot-watch" in r.out, r
+
+
+@case('hits=$(watch_hits <<<"$names" 2>/dev/null)', 'hits=$(watch_hits <<<"$names" 2>/dev/null); hits=${hits:-ok:}')
+def failed_watch_check_never_reads_as_no_match(run):
+    # A fake jq fails for the per-PR check only: the start-of-run check of the list passes.
+    r = run([bump(5, "left-pad")], watch=WATCH, jq_fails_on="left-pad")
+    assert_not_merged(r, says="#5: skip (Dependabot update of a watched package: unknown, the check failed;")
+
+
+@case('if [ "$author" = "dependabot[bot]" ] && is_major', 'if [ "$author" = "dependabot[bot]" ] && [ -z "$watch" ] && is_major')
+def major_update_is_still_skipped_with_a_watch_list(run):
+    r = run([dependabot_pr(5, "Bump left-pad from 1.3.0 to 2.0.0", "Bumps [left-pad](https://x) from 1.3.0 to 2.0.0.",
+                           commits=[dep_commit("left-pad")])], watch=WATCH)
+    assert_not_merged(r, says="#5: skip (Dependabot major update")
+
+
 # ---------- runners ----------
 
 @pytest.mark.parametrize("name", list(CASES))
@@ -908,12 +1217,14 @@ def test_workflow_is_reusable_and_pins_nothing_from_the_caller():
 
 def test_script_matches_template_v7_except_known_changes():
     """The logic is template v7; only the own-check filter, the protected path list, the
-    CodeRabbit check-run review and the dispatch after a merge changed.
+    CodeRabbit check-run review, the dispatch after a merge and the watch list changed.
 
     v1.0.1 added the zizmor config to the protected paths. v1.0.2 counts CodeRabbit's
     check-run review, stops that check run from counting as "a CI check ran", and keeps the
     latest check run per name and app, not per name. v1.1.0 sends a `repository_dispatch`
-    after each merge and turns the run red when that fails."""
+    after each merge and turns the run red when that fails. v1.2.0 reads the repo's
+    `.github/dependabot-watch`, leaves a Dependabot PR that names a watched package to a
+    person, and adds that file to the protected paths."""
     template = HERE / "fixtures/merge-when-clean-v7.yml"
     v7 = extract_script(template.read_text())
     v7 = v7.replace('select(.name!="Merge when clean")',
@@ -922,7 +1233,7 @@ def test_script_matches_template_v7_except_known_changes():
                     r'^\.github/workflows/(reusable-)?merge-when-clean\.yml$|')
     v7 = v7.replace(r'|^\.github/merge-hold-paths$' + "'",
                     r'|^\.github/merge-hold-paths$|^(\.github/)?zizmor\.ya?ml$' + "'")
-    for old, new in V102_CHANGES + V110_CHANGES:
+    for old, new in V102_CHANGES + V110_CHANGES + V120_CHANGES:
         assert v7.count(old) == 1, old
         v7 = v7.replace(old, new)
     assert v7 == SCRIPT
@@ -1014,5 +1325,93 @@ notify_failed=0
      """if [ "$notify_failed" != 0 ]; then echo "a merge could not start the default branch's workflows (see above); run them by hand"; fi
 if [ "$read_failed" != 0 ]; then echo "some PRs could not be read (see above); they were not merged"; exit 1; fi
 [ "$notify_failed" = 0 ] || exit 1
+"""),
+]
+
+
+# v1.2.0, as (v7 text after the v1.1.0 changes, new text).
+V120_CHANGES = [
+    (r"""# 0 when any "from A to B" in the text changes the major version (or the minor of a 0.x).
+""",
+     r"""# Optional per-repo watch list for Dependabot PRs: one regex per line, matched against each
+# package name that Dependabot writes in the PR. dependabot-heal reads the same file. Read
+# from the default branch, never from the PR. Missing means no list. Unreadable, or a bad
+# regex, means merge no Dependabot PR: owner PRs still go on, and the run ends red.
+watch_ok=yes
+if watch=$(gh api "repos/$REPO/contents/.github/dependabot-watch?ref=$base" \
+             -H "Accept: application/vnd.github.raw" 2>"$err"); then
+  watch=$(sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' <<<"$watch" | grep -vE '^(#|$)' || true)
+elif grep -q 'HTTP 404' "$err"; then
+  watch=""
+else
+  echo "could not read .github/dependabot-watch: $(head -c 200 "$err"); merging no Dependabot PR"
+  watch=""; watch_ok=no
+fi
+# Prints "ok:" and the names on stdin that match a line of the watch list: "ok:a, b", or "ok:"
+# alone when none does. Prints nothing and fails on a bad regex. Every line is tried on every
+# name. jq's regex engine reads `^next$`, `^@aws-sdk/` and `\d` the way dependabot-heal's
+# does; grep -E does not.
+watch_hits() {
+  jq -Rrn --arg pats "$watch" '($pats | split("\n")) as $p
+    | [inputs | select(length > 0)] | unique
+    | map(select(. as $n | [$p[] | . as $re | $n | test($re)] | any)) | "ok:" + join(", ")'
+}
+if [ -n "$watch" ]; then
+  echo "watch list: $(tr '\n' ' ' <<<"$watch")"
+  # Try every line once now, so a bad regex shows in a run that checks only owner PRs too.
+  watch_hits <<<"probe" >/dev/null 2>"$err" \
+    || { echo "bad regex in .github/dependabot-watch: $(head -c 200 "$err"); merging no Dependabot PR"; watch_ok=no; }
+fi
+
+# Every package name that Dependabot writes for a PR, one per line. $1 is the title; stdin is
+# the PR body and the commit messages. Sources: `dependency-name:` in the commit message, the
+# "Updates `x`" lines, the rows of a group's table, each link on a "Bumps" line, and the title.
+dep_names() {
+  local text; text=$(cat)
+  {
+    sed -nE 's/^[[:space:]]*-?[[:space:]]*dependency-name:[[:space:]]*//p' <<<"$text" | tr -d "\"'" | sed -E 's/[[:space:]]+$//'
+    sed -nE 's/^Updates `([^`]+)`.*/\1/p' <<<"$text"
+    sed -nE 's/^\|[[:space:]]*\[([^]]+)\]\(.*/\1/p' <<<"$text"
+    grep -E '^Bumps ' <<<"$text" | grep -oE '\[[^]]+\]\(' | sed -E 's/^\[//; s/\]\($//'
+    # "bump a from 1 to 2" and "Bump a and b". Not "bump the x group": a name has no space.
+    grep -E '[Bb]ump ' <<<"$1" | sed -E 's/^.*[Bb]ump //; s/ (from|in|across|with) .*$//' \
+      | awk '{gsub(/,? and |, /, "\n"); print}' | grep -vE '[[:space:]]'
+  } | grep . | sort -u
+}
+
+# 0 when any "from A to B" in the text changes the major version (or the minor of a 0.x).
+"""),
+    (" author labels changed files ", " author labels msgs names hits changed files "),
+    (r"""|^(\.github/)?zizmor\.ya?ml$'""", r"""|^(\.github/)?zizmor\.ya?ml$|^\.github/dependabot-watch$'"""),
+    (r"""    echo "#$pr: skip (Dependabot major update; a person merges these)"; return
+  fi
+""",
+     r"""    echo "#$pr: skip (Dependabot major update; a person merges these)"; return
+  fi
+  if [ "$author" = "dependabot[bot]" ] && [ "$watch_ok" != yes ]; then
+    echo "#$pr: skip (Dependabot PR, and the watch list could not be used)"; return
+  fi
+  if [ "$author" = "dependabot[bot]" ] && [ -n "$watch" ]; then
+    msgs=$(gh api --paginate "repos/$REPO/pulls/$pr/commits?per_page=100" --jq '.[].commit.message') \
+      || { echo "#$pr: could not read the commits"; read_failed=1; return; }
+    names=$(dep_names "$title" <<<"$body"$'\n'"$msgs")
+    # Fail closed: no name read means the check saw nothing, not that nothing is watched.
+    if [ -z "$names" ]; then echo "#$pr: skip (could not read which packages Dependabot updates; the repo has a watch list)"; return; fi
+    # Only "ok:" alone lets the PR go on. A watched name stops it, and so does a check that
+    # printed nothing, so a failed check never reads as "no match".
+    hits=$(watch_hits <<<"$names" 2>/dev/null)
+    if [ "$hits" != "ok:" ]; then
+      hits=${hits#ok:}
+      echo "#$pr: skip (Dependabot update of a watched package: ${hits:-unknown, the check failed}; a person merges these)"; return
+    fi
+  fi
+"""),
+    (r"""if [ "$read_failed" != 0 ]; then echo "some PRs could not be read (see above); they were not merged"; exit 1; fi
+[ "$notify_failed" = 0 ] || exit 1
+""",
+     r"""if [ "$watch_ok" != yes ]; then echo "the watch list could not be used (see above); no Dependabot PR was merged"; fi
+if [ "$read_failed" != 0 ]; then echo "some PRs could not be read (see above); they were not merged"; exit 1; fi
+[ "$notify_failed" = 0 ] || exit 1
+[ "$watch_ok" = yes ] || exit 1
 """),
 ]

@@ -17,14 +17,21 @@ name: Merge when clean (reusable)
 #      CI check: it never counts as the review, and it blocks when it is not green.
 #   3. 0 unresolved review threads, no "changes requested" review, no merge conflicts,
 #      and at least one CI check ran. Anything it cannot read in full blocks the merge.
-# Covers only PRs that opt in: Dependabot PRs (not major updates), and the owner's PRs from a
-# `security/` branch or labelled `automerge`. Other PRs are left to the owner and
+# Covers only PRs that opt in: Dependabot PRs (not major updates, and not an update of a package on
+# the repo's watch list), and the owner's PRs from a `security/` branch or labelled `automerge`. Other PRs are left to the owner and
 # to Claude sessions working under the merge-when-clean rule. Skips drafts, forks, Night Shift PRs,
 # PRs labelled `needs-owner` / `do-not-merge`, and PRs that touch database rules,
-# migrations, infra, the caller or this file, the zizmor config, or a path listed in the repo's optional
+# migrations, infra, the caller or this file, the zizmor config, the watch list, or a path listed in the repo's optional
 # `.github/merge-hold-paths` (one regex per line, read from the default branch).
-# Owner decision 2026-10-25. Logic = template v7 plus the check-run review (v1.0.2) and the
-# dispatch after a merge (v1.1.0); tests in tests/merge_when_clean/test_merge_when_clean.py.
+# Owner decision 2026-10-25. Logic = template v7 plus the check-run review (v1.0.2), the
+# dispatch after a merge (v1.1.0) and the watch list (v1.2.0); tests in
+# tests/merge_when_clean/test_merge_when_clean.py.
+#
+# The watch list (v1.2.0) is the repo's optional `.github/dependabot-watch`: one regex per line,
+# matched against each package name that Dependabot writes in the PR. dependabot-heal reads the
+# same file. The job reads it from the default branch, never from the PR. A Dependabot PR that
+# names a matching package is left to a person. A list that cannot be read, or that holds a bad
+# regex, stops the Dependabot merges of that run and turns the run red.
 #
 # The caller sets the triggers, the token permissions (contents/pull-requests write,
 # checks/statuses read) and the `status` success `if`. It must not set a concurrency group
@@ -105,6 +112,52 @@ jobs:
             if [ "$rc" -gt 1 ]; then echo "bad regex in .github/merge-hold-paths (grep $rc); merging nothing"; exit 1; fi
           fi
 
+          # Optional per-repo watch list for Dependabot PRs: one regex per line, matched against each
+          # package name that Dependabot writes in the PR. dependabot-heal reads the same file. Read
+          # from the default branch, never from the PR. Missing means no list. Unreadable, or a bad
+          # regex, means merge no Dependabot PR: owner PRs still go on, and the run ends red.
+          watch_ok=yes
+          if watch=$(gh api "repos/$REPO/contents/.github/dependabot-watch?ref=$base" \
+                       -H "Accept: application/vnd.github.raw" 2>"$err"); then
+            watch=$(sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' <<<"$watch" | grep -vE '^(#|$)' || true)
+          elif grep -q 'HTTP 404' "$err"; then
+            watch=""
+          else
+            echo "could not read .github/dependabot-watch: $(head -c 200 "$err"); merging no Dependabot PR"
+            watch=""; watch_ok=no
+          fi
+          # Prints "ok:" and the names on stdin that match a line of the watch list: "ok:a, b", or "ok:"
+          # alone when none does. Prints nothing and fails on a bad regex. Every line is tried on every
+          # name. jq's regex engine reads `^next$`, `^@aws-sdk/` and `\d` the way dependabot-heal's
+          # does; grep -E does not.
+          watch_hits() {
+            jq -Rrn --arg pats "$watch" '($pats | split("\n")) as $p
+              | [inputs | select(length > 0)] | unique
+              | map(select(. as $n | [$p[] | . as $re | $n | test($re)] | any)) | "ok:" + join(", ")'
+          }
+          if [ -n "$watch" ]; then
+            echo "watch list: $(tr '\n' ' ' <<<"$watch")"
+            # Try every line once now, so a bad regex shows in a run that checks only owner PRs too.
+            watch_hits <<<"probe" >/dev/null 2>"$err" \
+              || { echo "bad regex in .github/dependabot-watch: $(head -c 200 "$err"); merging no Dependabot PR"; watch_ok=no; }
+          fi
+
+          # Every package name that Dependabot writes for a PR, one per line. $1 is the title; stdin is
+          # the PR body and the commit messages. Sources: `dependency-name:` in the commit message, the
+          # "Updates `x`" lines, the rows of a group's table, each link on a "Bumps" line, and the title.
+          dep_names() {
+            local text; text=$(cat)
+            {
+              sed -nE 's/^[[:space:]]*-?[[:space:]]*dependency-name:[[:space:]]*//p' <<<"$text" | tr -d "\"'" | sed -E 's/[[:space:]]+$//'
+              sed -nE 's/^Updates `([^`]+)`.*/\1/p' <<<"$text"
+              sed -nE 's/^\|[[:space:]]*\[([^]]+)\]\(.*/\1/p' <<<"$text"
+              grep -E '^Bumps ' <<<"$text" | grep -oE '\[[^]]+\]\(' | sed -E 's/^\[//; s/\]\($//'
+              # "bump a from 1 to 2" and "Bump a and b". Not "bump the x group": a name has no space.
+              grep -E '[Bb]ump ' <<<"$1" | sed -E 's/^.*[Bb]ump //; s/ (from|in|across|with) .*$//' \
+                | awk '{gsub(/,? and |, /, "\n"); print}' | grep -vE '[[:space:]]'
+            } | grep . | sort -u
+          }
+
           # 0 when any "from A to B" in the text changes the major version (or the minor of a 0.x).
           is_major() {
             local a b seen=no
@@ -142,7 +195,7 @@ jobs:
           }
 
           check_pr() {
-            local pr=$1 j sha title body summary author labels changed files paths rc runs total ci pending failed st bad fo fo_open cr crc reviewed gql decision more unresolved changes
+            local pr=$1 j sha title body summary author labels msgs names hits changed files paths rc runs total ci pending failed st bad fo fo_open cr crc reviewed gql decision more unresolved changes
             j=$(gh api "repos/$REPO/pulls/$pr") || { echo "#$pr: could not read the PR"; read_failed=1; return; }
             sha=$(jq -r .head.sha <<<"$j")
             title=$(jq -r '.title // ""' <<<"$j")
@@ -157,6 +210,23 @@ jobs:
             if [ "$author" = "dependabot[bot]" ] && is_major <<<"$title"$'\n'"$summary"; then
               echo "#$pr: skip (Dependabot major update; a person merges these)"; return
             fi
+            if [ "$author" = "dependabot[bot]" ] && [ "$watch_ok" != yes ]; then
+              echo "#$pr: skip (Dependabot PR, and the watch list could not be used)"; return
+            fi
+            if [ "$author" = "dependabot[bot]" ] && [ -n "$watch" ]; then
+              msgs=$(gh api --paginate "repos/$REPO/pulls/$pr/commits?per_page=100" --jq '.[].commit.message') \
+                || { echo "#$pr: could not read the commits"; read_failed=1; return; }
+              names=$(dep_names "$title" <<<"$body"$'\n'"$msgs")
+              # Fail closed: no name read means the check saw nothing, not that nothing is watched.
+              if [ -z "$names" ]; then echo "#$pr: skip (could not read which packages Dependabot updates; the repo has a watch list)"; return; fi
+              # Only "ok:" alone lets the PR go on. A watched name stops it, and so does a check that
+              # printed nothing, so a failed check never reads as "no match".
+              hits=$(watch_hits <<<"$names" 2>/dev/null)
+              if [ "$hits" != "ok:" ]; then
+                hits=${hits#ok:}
+                echo "#$pr: skip (Dependabot update of a watched package: ${hits:-unknown, the check failed}; a person merges these)"; return
+              fi
+            fi
 
             # Fail closed: if the file list cannot be read in full, do not merge.
             changed=$(jq -r .changed_files <<<"$j")
@@ -167,7 +237,7 @@ jobs:
             fi
             # No pipes into grep -q: under pipefail an early grep exit can turn a match into a failure.
             paths=$(tr '\t' '\n' <<<"$files")
-            grep -Eq '(^|/)(firestore\.rules|storage\.rules|database\.rules\.json)$|(^|/)migrations/|(^|/)terraform/|\.tf$|^\.github/workflows/(reusable-)?merge-when-clean\.yml$|^\.github/merge-hold-paths$|^(\.github/)?zizmor\.ya?ml$' <<<"$paths"; rc=$?
+            grep -Eq '(^|/)(firestore\.rules|storage\.rules|database\.rules\.json)$|(^|/)migrations/|(^|/)terraform/|\.tf$|^\.github/workflows/(reusable-)?merge-when-clean\.yml$|^\.github/merge-hold-paths$|^(\.github/)?zizmor\.ya?ml$|^\.github/dependabot-watch$' <<<"$paths"; rc=$?
             if [ "$rc" != 1 ]; then echo "#$pr: skip (touches files the owner merges, or the check failed: $rc)"; return; fi
             if [ -n "$hold" ]; then
               grep -Eq -f <(printf '%s\n' "$hold") <<<"$paths"; rc=$?
@@ -236,5 +306,7 @@ jobs:
           notify_failed=0
           while read -r pr; do check_pr "$pr" </dev/null; done < <(sort -n <<<"$prs")
           if [ "$notify_failed" != 0 ]; then echo "a merge could not start the default branch's workflows (see above); run them by hand"; fi
+          if [ "$watch_ok" != yes ]; then echo "the watch list could not be used (see above); no Dependabot PR was merged"; fi
           if [ "$read_failed" != 0 ]; then echo "some PRs could not be read (see above); they were not merged"; exit 1; fi
           [ "$notify_failed" = 0 ] || exit 1
+          [ "$watch_ok" = yes ] || exit 1

@@ -3,7 +3,8 @@
 `.github/workflows/reusable-merge-when-clean.yml` merges an open PR once it is clean on its head
 commit: CI green, a real review on that commit, and no open thread. Its header lists what it
 merges and what it skips. An optional `.github/merge-hold-paths` in the calling repo (one regex
-per line) holds more paths for the owner.
+per line) holds more paths for the owner. An optional `.github/dependabot-watch` (one regex per
+line) holds Dependabot updates of the packages it names ("The watch list for Dependabot PRs").
 
 ## What counts as a review
 
@@ -93,6 +94,8 @@ Other paths in this repo, and every other `uses:`, still fall under zizmor's imp
 `"*": hash-pin`. From v1.0.1 the shared job never merges a PR that touches the zizmor
 config; the owner merges those. From v1.0.2 it counts CodeRabbit's check-run review. From
 v1.1.0 it sends a `repository_dispatch` after each merge ("Run CI and deploys after a merge").
+From v1.2.0 it leaves a Dependabot update of a watched package to a person ("The watch list for
+Dependabot PRs").
 
 ## When the job wakes
 
@@ -234,6 +237,77 @@ gh api -X POST repos/Tatendaz/<repo>/dispatches -f event_type=merge-when-clean
 Anyone who can push to the repo can send this event. It starts the default branch's own copy
 of each workflow on the default branch's own code, the same as a push to that branch does.
 
+## The watch list for Dependabot PRs
+
+The job merges Dependabot minor and patch updates. A repo can name packages that a person must
+read first: `.github/dependabot-watch`, one regex per line. Lines that start with `#` and empty
+lines do not count. Spaces around a line are cut. Good entries are the web server, sign-in and
+token packages, database packages and packages that run a build script on install:
+
+```text
+# The web server, sign-in and tokens.
+^next$
+^jose$
+# File storage.
+^@aws-sdk/
+```
+
+dependabot-heal (`Tatendaz/dependabot-heal`) reads the same file. From v1.2.0 this job reads it
+too. On 2026-12-05 heal had no launchd job on the owner's Mac, so this job was the only thing
+that merged Dependabot PRs, and it merged them within seconds of green CI.
+
+What the job does on each run:
+
+1. It reads the file from the default branch, never from the PR. A PR cannot take a package off
+   the list for itself.
+2. For each Dependabot PR it collects every package name that Dependabot wrote:
+   - `dependency-name:` lines in the commit messages (all commits of the PR),
+   - ``Updates `name` from`` lines and the rows of a group's table, in the PR body and the commit
+     messages,
+   - each link on a line that starts with `Bumps`,
+   - the title: `bump name from 1 to 2` and `Bump a and b`.
+3. It tests each name against each line with jq's `test`. A match ends the check for that PR:
+   `#211: skip (Dependabot update of a watched package: jose, next; a person merges these)`.
+
+A run with no PR to check (no Dependabot PR and no owner PR that opted in) ends before it
+reads the file, so it does not see a broken list. Nothing can merge in such a run.
+
+The job never merges a PR that changes `.github/dependabot-watch`, also not one from the
+owner's `security/` branch or with the `automerge` label. The owner merges those, so no PR can
+take a package off the list and then merge by itself.
+
+The watch list applies to Dependabot PRs only. The owner's `security/` and `automerge` PRs are
+not checked against it. A repo with no file works as before, and the job does not read the
+commits there.
+
+The job does not merge a Dependabot PR when it cannot do the check:
+
+| Case | What the job does | Run ends |
+|---|---|---|
+| The file is missing (HTTP 404) | No watch list. Dependabot PRs merge as before. | green |
+| The file cannot be read (any other error) | Merges no Dependabot PR. Owner PRs go on. | red |
+| A line is a bad regex | Merges no Dependabot PR. Owner PRs go on. Found at the start of each run that has a PR to check, also when none of them is a Dependabot PR. | red |
+| jq fails on the check of one PR | Does not merge that PR. | green |
+| The commits of a PR cannot be read | Does not merge that PR. | red |
+| No package name can be read from a PR | Does not merge that PR. | green |
+
+Limits:
+
+- **The job reads names, not lockfiles.** A watched package that moves only in the lockfile,
+  pulled up by the update of another package, is not seen. dependabot-heal compares the
+  lockfile at the PR head with the merge base and catches that case. Until heal runs, keep
+  such packages safe another way: pnpm's `minimumReleaseAge` and `allowBuilds`.
+- **A commit that a person adds to a Dependabot PR is not checked.** The names come from what
+  Dependabot wrote.
+- **Regex dialect.** jq uses Oniguruma and heal uses Python's `re`. Both read anchors, classes,
+  groups and `\d` the same way. Keep lines simple: `^name$` or `^@scope/`. A line that jq
+  cannot compile stops the Dependabot merges, as in the table.
+
+Checked on 2026-12-05 with the title, body and commit of a real group PR (22 updates, private
+repo) and that repo's own list of 13 lines. The test harness's fake `gh` served them to the
+script with CI and review green and no label. The v1.1.0 script called `gh pr merge`. The
+v1.2.0 script named the 7 watched packages in its `skip` line and made no merge call.
+
 ## The tag ruleset
 
 A ruleset on this repo holds the tags. Its name is `merge-when-clean tags`, its id is 28821428,
@@ -295,8 +369,61 @@ gh api -X POST repos/Tatendaz/coderabbit-failover/rulesets --input - <<'JSON'
 JSON
 ```
 
-The ruleset covers tags only. A branch with the name `merge-when-clean-v1` is not covered.
-zizmor's online `ref-confusion` audit flags a `uses:` ref that is both a tag and a branch.
+The ruleset covers tags only. A second ruleset covers branches with the same names.
+
+## The branch ruleset
+
+A branch named `merge-when-clean-v1` would sit next to the tag of the same name. zizmor's
+online `ref-confusion` audit flags a `uses:` ref that is both a tag and a branch. Which of the
+two GitHub then runs for `uses: ...@merge-when-clean-v1` was not tested. The ruleset removes
+the question: nobody but an admin can make such a branch.
+
+Its name is `merge-when-clean branches`, its id is 28827275, and it is active since 2026-12-05.
+
+| Field | Value |
+|---|---|
+| Target | branches that match `refs/heads/merge-when-clean-v*` |
+| Rules | `creation` (no new branch), `update` (no push), `deletion` (no delete), `non_fast_forward` (no force push) |
+| Bypass | the repository admin role, always |
+
+No such branch exists, and none is needed. `git ls-remote --heads origin 'merge-when-clean*'`
+prints nothing.
+
+Tested on 2026-12-05 with a probe branch, `merge-when-clean-v0.0.0-probe`:
+
+- The owner's login created it, moved it forward, forced it back and deleted it. GitHub printed
+  `Bypassed rule violations for refs/heads/merge-when-clean-v0.0.0-probe:` with `- Cannot
+  update this protected ref.`, `- Cannot force-push to this branch` and `- Cannot delete this
+  branch`. For the create it printed `- Cannot create ref due to creations being restricted.`
+  and made the branch.
+- A workflow job with `contents: write` could not
+  (run [47554542256](https://github.com/Tatendaz/coderabbit-failover/actions/runs/47554542256)).
+  The create of `merge-when-clean-v0.0.0-probe2` failed with `Reference update failed (HTTP
+  422)`, the update with `Repository rule violations found: Cannot update this protected ref.
+  (HTTP 422)`, and the delete with `Cannot delete this branch (HTTP 422)`. The same token
+  created and deleted a branch outside the pattern, so it did hold write access.
+- Both probe branches are gone, and the 10 tag lines of `git ls-remote --tags origin
+  'merge-when-clean*'` did not change.
+- A deploy key and a collaborator below admin were not tested. The repo has neither.
+
+Read it, or make it again if it is gone. Then change the id in this file:
+
+```bash
+id=$(gh api repos/Tatendaz/coderabbit-failover/rulesets --jq '.[] | select(.name=="merge-when-clean branches") | .id')
+gh api "repos/Tatendaz/coderabbit-failover/rulesets/$id" \
+  --jq '{id, name, enforcement, include: .conditions.ref_name.include, rules: [.rules[].type], bypass_actors}'
+
+gh api -X POST repos/Tatendaz/coderabbit-failover/rulesets --input - <<'JSON'
+{
+  "name": "merge-when-clean branches",
+  "target": "branch",
+  "enforcement": "active",
+  "bypass_actors": [{ "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always" }],
+  "conditions": { "ref_name": { "include": ["refs/heads/merge-when-clean-v*"], "exclude": [] } },
+  "rules": [{ "type": "creation" }, { "type": "update" }, { "type": "deletion" }, { "type": "non_fast_forward" }]
+}
+JSON
+```
 
 ## Release a fix
 
@@ -309,7 +436,7 @@ Each fix is one merge and one tag move. Every caller picks it up on its next run
 
    ```bash
    gh auth status                     # must be the owner's login
-   new=merge-when-clean-v1.2.0        # the next version; change it
+   new=merge-when-clean-v1.3.0        # the next version; change it
    git fetch origin --tags --force && git switch main && git pull --ff-only &&
      sha=$(git rev-parse HEAD) &&
      git tag -a "$new" -m "$new: <what changed>" "$sha" &&
@@ -374,4 +501,5 @@ on it. Set `MWC_BASH=/bin/bash` to run the cases with another bash. They run in 
 workflow on Ubuntu and macOS.
 
 The fake `gh` logs the body of each `--input -` call, so a case can read the dispatch the script
-sent. A fake `sleep` on PATH returns at once and logs the call.
+sent. A fake `sleep` on PATH returns at once and logs the call. The watch-list cases serve
+`.github/dependabot-watch` and each PR's commit messages through the same fake.
